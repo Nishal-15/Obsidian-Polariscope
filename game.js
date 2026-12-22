@@ -92,6 +92,18 @@ const CONFIG = Object.freeze({
     shatterCore: "#fff5ec",
     shatterEdge: "#5ce1e6"
   }),
+  STABILITY: Object.freeze({
+    max: 100,
+    drainPerSec: 38,
+    probeRadius: 18,
+    stationBaseOffsetY: 18,
+    stationBaseRadius: 38,
+    stationDisableDuration: 3.2,
+    shakeIntensity: 9,
+    shakeDecay: 24,
+    hudFlashDecay: 2.8,
+    sparkRate: 18
+  }),
   PROBE_SLIDE_SPEED: 11,
   PROBE_OFFSET_Y: -78,
   STATION_HIT_RADIUS_X: 64,
@@ -214,7 +226,9 @@ const state = {
   levelTimeRemaining: 90,
   hasSelectedStation: false,
   hasAdjustedFilter: false,
-  stability: 1,
+  stability: 100,
+  screenShake: 0,
+  hudFlash: 0,
   hudNeedle: 0,
   cleavagePlanes: [],
   shards: [],
@@ -336,7 +350,9 @@ function initStations(stationDefs) {
     alignment: 0,
     angleError: 0,
     withinTolerance: false,
-    alignmentTier: "wrong"
+    alignmentTier: "wrong",
+    disabledTimer: 0,
+    sparkAccum: 0
   }));
 }
 
@@ -497,7 +513,8 @@ function initCleavagePlanes(defs, levelSeedOffset = 0) {
       progress: 0,
       lastSpawnedSeg: 0,
       alpha: 1,
-      damaged: false
+      damaged: false,
+      hitActiveStation: false
     };
   });
 }
@@ -526,11 +543,91 @@ function spawnShards(x, y, count, dirX, dirY) {
   }
 }
 
+function distPointToSegmentSq(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 0.0001) {
+    const ex = px - x1;
+    const ey = py - y1;
+    return ex * ex + ey * ey;
+  }
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  const cx = x1 + t * dx;
+  const cy = y1 + t * dy;
+  const ex = px - cx;
+  const ey = py - cy;
+  return ex * ex + ey * ey;
+}
+
+function circleHitsActivePlane(cx, cy, radius, plane) {
+  if (plane.phase !== "shattering") return false;
+  const pts = plane.points;
+  if (!pts || pts.length < 2) return false;
+
+  const rSq = radius * radius;
+  const segFloat = Math.max(0, Math.min(1, plane.progress)) * (pts.length - 1);
+  const fullIdx = Math.floor(segFloat);
+  const frac = segFloat - fullIdx;
+
+  for (let i = 0; i < fullIdx && i < pts.length - 1; i++) {
+    if (distPointToSegmentSq(cx, cy, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y) <= rSq) {
+      return true;
+    }
+  }
+
+  if (fullIdx < pts.length - 1 && frac > 0) {
+    const a = pts[fullIdx];
+    const b = pts[fullIdx + 1];
+    const hx = a.x + (b.x - a.x) * frac;
+    const hy = a.y + (b.y - a.y) * frac;
+    if (distPointToSegmentSq(cx, cy, a.x, a.y, hx, hy) <= rSq) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function spawnElectricSparks(x, y, count) {
+  const colors = ["#fef08a", "#5ce1e6", "#ff9b71", "#ffffff"];
+  for (let i = 0; i < count; i++) {
+    if (state.shards.length >= CONFIG.CLEAVAGE.maxShards) {
+      state.shards.shift();
+    }
+    const angle = -Math.PI * Math.random();
+    const speed = 55 + Math.random() * 145;
+    state.shards.push({
+      x: x + (Math.random() - 0.5) * 34,
+      y: y + (Math.random() - 0.5) * 10,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 20,
+      rot: Math.random() * Math.PI * 2,
+      vRot: (Math.random() - 0.5) * 18,
+      size: 1.8 + Math.random() * 2.8,
+      life: 0,
+      maxLife: 0.25 + Math.random() * 0.3,
+      color: colors[Math.floor(Math.random() * colors.length)]
+    });
+  }
+}
+
 function updateCleavagePlanes(dt) {
   const isPlaying = state.gameState === GAME_STATES.PLAYING;
+  const stabCfg = CONFIG.STABILITY;
 
-  /* Always finish animating active shard particles when paused? Only advance in PLAYING */
+  /* Decay screen shake and HUD flash smoothly */
+  if (state.screenShake > 0) {
+    state.screenShake = Math.max(0, state.screenShake - stabCfg.shakeDecay * dt);
+  }
+  if (state.hudFlash > 0) {
+    state.hudFlash = Math.max(0, state.hudFlash - stabCfg.hudFlashDecay * dt);
+  }
+
   if (!isPlaying) return;
+
+  let probeHitThisFrame = false;
+  const activeStation = stations[state.activeStationIndex];
 
   for (const plane of state.cleavagePlanes) {
     plane.timer += dt;
@@ -542,6 +639,7 @@ function updateCleavagePlanes(dt) {
         plane.progress = 0;
         plane.alpha = 1;
         plane.damaged = false;
+        plane.hitActiveStation = false;
       }
     } else if (plane.phase === "warning") {
       if (plane.timer >= plane.warningDuration) {
@@ -550,6 +648,7 @@ function updateCleavagePlanes(dt) {
         plane.progress = 0;
         plane.lastSpawnedSeg = 0;
         plane.alpha = 1;
+        plane.hitActiveStation = false;
         spawnShards(plane.startX, plane.startY, CONFIG.CLEAVAGE.burstShards, plane.dirX, plane.dirY);
       }
     } else if (plane.phase === "shattering") {
@@ -565,6 +664,32 @@ function updateCleavagePlanes(dt) {
         }
       }
 
+      /* Line vs. circle collision test: player probe vs active crack */
+      if (circleHitsActivePlane(state.probe.x, state.probe.y, stabCfg.probeRadius, plane)) {
+        probeHitThisFrame = true;
+      }
+
+      /* Line vs. circle collision test: active station base vs active crack */
+      if (
+        activeStation &&
+        !plane.hitActiveStation &&
+        circleHitsActivePlane(
+          activeStation.x,
+          activeStation.y + stabCfg.stationBaseOffsetY,
+          stabCfg.stationBaseRadius,
+          plane
+        )
+      ) {
+        plane.hitActiveStation = true;
+        activeStation.disabledTimer = Math.max(
+          activeStation.disabledTimer,
+          stabCfg.stationDisableDuration
+        );
+        state.screenShake = Math.max(state.screenShake, stabCfg.shakeIntensity * 1.15);
+        state.hudFlash = 1;
+        spawnElectricSparks(activeStation.x, activeStation.y + stabCfg.stationBaseOffsetY, 18);
+      }
+
       if (plane.progress >= 1) {
         plane.phase = "done";
         plane.timer = 0;
@@ -577,7 +702,18 @@ function updateCleavagePlanes(dt) {
         plane.progress = 0;
         plane.alpha = 1;
         plane.damaged = false;
+        plane.hitActiveStation = false;
       }
+    }
+  }
+
+  /* Drain stability, shake screen, and flash HUD while probe touches an active crack */
+  if (probeHitThisFrame) {
+    state.stability = Math.max(0, state.stability - stabCfg.drainPerSec * dt);
+    state.screenShake = Math.max(state.screenShake, stabCfg.shakeIntensity);
+    state.hudFlash = Math.min(1, state.hudFlash + 0.65);
+    if (Math.random() < 0.45) {
+      spawnElectricSparks(state.probe.x, state.probe.y, 2);
     }
   }
 
@@ -610,7 +746,9 @@ function loadLevel(index) {
   state.level = lvl.id;
   state.time = 0;
   state.levelTimeRemaining = lvl.timeLimit;
-  state.stability = 1;
+  state.stability = CONFIG.STABILITY.max;
+  state.screenShake = 0;
+  state.hudFlash = 0;
   state.hudNeedle = 0;
   state.hasSelectedStation = false;
   state.hasAdjustedFilter = false;
@@ -1130,7 +1268,7 @@ function bindInput() {
 
     if (input.drag.active && state.gameState === GAME_STATES.PLAYING) {
       const s = stations[input.drag.stationIndex];
-      if (s) {
+      if (s && s.disabledTimer <= 0) {
         const c = getDiscCenter(s, input.drag.disc);
         const pointerAngle = (Math.atan2(input.mouse.y - c.y, input.mouse.x - c.x) * 180) / Math.PI;
         const delta = shortestAngleDelta(input.drag.lastPointerAngle, pointerAngle);
@@ -1184,7 +1322,7 @@ function bindInput() {
     (event) => {
       if (state.gameState !== GAME_STATES.PLAYING) return;
       const active = stations[state.activeStationIndex];
-      if (!active) return;
+      if (!active || active.disabledTimer > 0) return;
 
       event.preventDefault();
       const dir = Math.sign(event.deltaY);
@@ -1293,9 +1431,25 @@ function updateStations(dt) {
 
   for (let i = 0; i < stations.length; i++) {
     const s = stations[i];
-    const isActive = isPlaying && i === state.activeStationIndex;
-    const draggingPol = input.drag.active && input.drag.stationIndex === i && input.drag.disc === "polarizer";
-    const draggingAna = input.drag.active && input.drag.stationIndex === i && input.drag.disc === "analyzer";
+    if (isPlaying && s.disabledTimer > 0) {
+      s.disabledTimer = Math.max(0, s.disabledTimer - dt);
+      s.sparkAccum += dt * CONFIG.STABILITY.sparkRate;
+      if (s.sparkAccum >= 1) {
+        const count = Math.floor(s.sparkAccum);
+        s.sparkAccum -= count;
+        spawnElectricSparks(s.x, s.y + CONFIG.STABILITY.stationBaseOffsetY, count);
+      }
+      if (s.disabledTimer <= 0) {
+        s.sparkAccum = 0;
+      }
+    }
+
+    const isDisabled = s.disabledTimer > 0;
+    const isActive = isPlaying && i === state.activeStationIndex && !isDisabled;
+    const draggingPol =
+      !isDisabled && input.drag.active && input.drag.stationIndex === i && input.drag.disc === "polarizer";
+    const draggingAna =
+      !isDisabled && input.drag.active && input.drag.stationIndex === i && input.drag.disc === "analyzer";
 
     let polInput = 0;
     let anaInput = 0;
@@ -2170,6 +2324,46 @@ function renderStations() {
       ctx.restore();
     }
 
+    /* Disabled station sparking arcs & countdown badge */
+    if (s.disabledTimer > 0) {
+      const baseY = s.y + CONFIG.STABILITY.stationBaseOffsetY;
+      ctx.save();
+      /* Crackling electrical arcs around the pedestal base */
+      ctx.strokeStyle = Math.sin(state.ambientTime * 42 + i) > 0 ? "#fef08a" : "#ff6b4a";
+      ctx.lineWidth = 1.6;
+      ctx.shadowColor = "#ff9b71";
+      ctx.shadowBlur = 8;
+      for (let a = 0; a < 3; a++) {
+        const ax = s.x + (Math.random() - 0.5) * 76;
+        const ay = baseY + (Math.random() - 0.5) * 18;
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(ax + (Math.random() - 0.5) * 20, ay - 6 - Math.random() * 14);
+        ctx.lineTo(ax + (Math.random() - 0.5) * 28, ay - 12 - Math.random() * 16);
+        ctx.stroke();
+      }
+      ctx.shadowBlur = 0;
+
+      /* Disabled warning pill */
+      const dLabel = `DISABLED ${s.disabledTimer.toFixed(1)}s`;
+      ctx.font = CONFIG.FONTS.hudLabel;
+      const dw = ctx.measureText(dLabel).width + 16;
+      const dh = 18;
+      const dx = s.x - dw / 2;
+      const dy = s.y - 68;
+      ctx.fillStyle = "rgba(32, 8, 10, 0.92)";
+      ctx.strokeStyle = CONFIG.COLORS.accentDanger;
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(dx, dy, dw, dh);
+      ctx.strokeRect(dx + 0.5, dy + 0.5, dw - 1, dh - 1);
+
+      ctx.fillStyle = CONFIG.COLORS.accentDanger;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(dLabel, s.x, dy + dh / 2 + 0.5);
+      ctx.restore();
+    }
+
     ctx.restore();
   }
 }
@@ -2467,7 +2661,16 @@ function renderHud() {
   const lh = hud.topLeftH;
 
   ctx.save();
-  drawHudPanel(lx, ly, lw, lh, hud.panelBorder);
+  const flash = state.hudFlash;
+  const leftBorder =
+    flash > 0.05
+      ? `rgba(255, 92, 119, ${(0.55 + flash * 0.45).toFixed(3)})`
+      : hud.panelBorder;
+  drawHudPanel(lx, ly, lw, lh, leftBorder);
+  if (flash > 0.02) {
+    ctx.fillStyle = `rgba(255, 72, 92, ${(flash * 0.24).toFixed(3)})`;
+    ctx.fillRect(lx, ly, lw, lh);
+  }
 
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
@@ -2519,12 +2722,14 @@ function renderHud() {
     ctx.strokeRect(pipX + 0.5, pipY + 0.5, 12, 8);
   }
 
-  /* Stability meter */
-  const stabPct = Math.round(Math.max(0, Math.min(1, state.stability)) * 100);
+  /* Stability meter (0–100) */
+  const stabVal = Math.max(0, Math.min(CONFIG.STABILITY.max, state.stability));
+  const stabNorm = stabVal / CONFIG.STABILITY.max;
+  const stabPct = Math.round(stabVal);
   const stabColor =
-    state.stability > 0.6
+    stabNorm > 0.6
       ? CONFIG.COLORS.accentSuccess
-      : state.stability > 0.3
+      : stabNorm > 0.3
         ? CONFIG.COLORS.accentAmber
         : CONFIG.COLORS.accentDanger;
 
@@ -2544,7 +2749,7 @@ function renderHud() {
   ctx.fillStyle = hud.trackBg;
   ctx.fillRect(barX, barY, barW, barH);
   ctx.fillStyle = stabColor;
-  ctx.fillRect(barX, barY, barW * Math.max(0, Math.min(1, state.stability)), barH);
+  ctx.fillRect(barX, barY, barW * stabNorm, barH);
   ctx.strokeStyle = "rgba(210, 248, 255, 0.3)";
   ctx.lineWidth = 1;
   ctx.strokeRect(barX + 0.5, barY + 0.5, barW - 1, barH - 1);
@@ -2998,6 +3203,14 @@ function renderShards() {
 
 function render() {
   ctx.clearRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
+
+  /* Apply screen shake to world layers while keeping the HUD crisp */
+  ctx.save();
+  if (state.screenShake > 0.1) {
+    const sx = (Math.random() - 0.5) * 2 * state.screenShake;
+    const sy = (Math.random() - 0.5) * 2 * state.screenShake;
+    ctx.translate(sx, sy);
+  }
   renderBackground();
   renderBridgesAndPillars();
   renderStations();
@@ -3006,6 +3219,17 @@ function render() {
   renderCleavagePlanes();
   renderShards();
   renderBridgeStatusLabels();
+  ctx.restore();
+
+  /* Subtle screen-edge crimson flash on crack impact */
+  if (state.hudFlash > 0.02) {
+    ctx.save();
+    ctx.strokeStyle = `rgba(255, 72, 92, ${(state.hudFlash * 0.65).toFixed(3)})`;
+    ctx.lineWidth = 10;
+    ctx.strokeRect(5, 5, CONFIG.WIDTH - 10, CONFIG.HEIGHT - 10);
+    ctx.restore();
+  }
+
   renderStateView();
   renderHud();
   renderDebugOverlay();
