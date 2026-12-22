@@ -1,0 +1,747 @@
+"use strict";
+
+/* ==========================================================================
+   CONFIG
+   ========================================================================== */
+const GAME_STATES = Object.freeze({
+  MENU: "MENU",
+  PLAYING: "PLAYING",
+  PAUSED: "PAUSED",
+  WIN: "WIN",
+  LOSE: "LOSE"
+});
+
+const CONFIG = Object.freeze({
+  WIDTH: 960,
+  HEIGHT: 640,
+  MAX_DT_MS: 50,
+  MAX_DT: 0.05,
+  FPS_SAMPLE_INTERVAL: 0.25,
+  HORIZON_Y: 430,
+  FLOOR_Y: 454,
+  PARALLAX_MARGIN: 64,
+  EMBER_COUNT: 42,
+  COLORS: Object.freeze({
+    skyTop: "#05060a",
+    skyMid: "#0d0f18",
+    skyLow: "#1e1218",
+    volcanicCore: "rgba(255, 112, 48, 0.34)",
+    volcanicMid: "rgba(184, 52, 28, 0.16)",
+    volcanicFade: "rgba(20, 10, 16, 0)",
+    cliffFarTop: "#131622",
+    cliffFarBottom: "#090a10",
+    cliffMidTop: "#0f121b",
+    cliffMidBottom: "#07080d",
+    cliffNearTop: "#0a0c12",
+    cliffNearBottom: "#040508",
+    cliffEdgeFar: "rgba(255, 130, 82, 0.12)",
+    cliffEdgeMid: "rgba(140, 165, 210, 0.14)",
+    cliffEdgeNear: "rgba(92, 225, 230, 0.18)",
+    floorTop: "#090b10",
+    floorBottom: "#040508",
+    floorGrid: "rgba(110, 135, 175, 0.08)",
+    frameStroke: "#262d3d",
+    textPrimary: "#e6e9f0",
+    textMuted: "#8d98ad",
+    accentCyan: "#5ce1e6",
+    accentAmber: "#f4b942",
+    accentDanger: "#ff5c77",
+    accentSuccess: "#5eead4",
+    debugBg: "rgba(7, 9, 14, 0.82)",
+    debugBorder: "rgba(92, 225, 230, 0.35)"
+  })
+});
+
+/* ==========================================================================
+   CANVAS & STATE
+   ========================================================================== */
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+const state = {
+  gameState: GAME_STATES.MENU,
+  previousState: null,
+  time: 0,
+  ambientTime: 0,
+  stateTime: 0,
+  frameCount: 0,
+  lastTimestamp: 0,
+  rafId: null,
+  parallaxTargetX: 0,
+  parallaxX: 0,
+  embers: [],
+  debug: {
+    showFps: false,
+    fps: 0,
+    frameMs: 0,
+    accumTime: 0,
+    accumFrames: 0
+  }
+};
+
+/* Offscreen caches for static background layers */
+const bgCache = {
+  sky: null,
+  floor: null,
+  cliffs: []
+};
+
+function setGameState(nextState) {
+  if (!Object.values(GAME_STATES).includes(nextState)) {
+    console.warn(`Invalid game state: ${nextState}`);
+    return false;
+  }
+
+  if (state.gameState === nextState) {
+    return false;
+  }
+
+  state.previousState = state.gameState;
+  state.gameState = nextState;
+  state.stateTime = 0;
+  return true;
+}
+
+/* ==========================================================================
+   DETERMINISTIC RNG
+   ========================================================================== */
+function createSeededRng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+/* ==========================================================================
+   OFFSCREEN BACKGROUND PRE-RENDERING
+   ========================================================================== */
+function createOffscreenCanvas(width, height) {
+  const off = document.createElement("canvas");
+  off.width = width;
+  off.height = height;
+  return off;
+}
+
+function buildSkyLayer() {
+  const off = createOffscreenCanvas(CONFIG.WIDTH, CONFIG.HEIGHT);
+  const g = off.getContext("2d");
+
+  const skyGrad = g.createLinearGradient(0, 0, 0, CONFIG.HORIZON_Y + 30);
+  skyGrad.addColorStop(0, CONFIG.COLORS.skyTop);
+  skyGrad.addColorStop(0.58, CONFIG.COLORS.skyMid);
+  skyGrad.addColorStop(1, CONFIG.COLORS.skyLow);
+  g.fillStyle = skyGrad;
+  g.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
+
+  /* Subtle volcanic horizon glow (left-center, center, right ridges) */
+  const glows = [
+    { x: CONFIG.WIDTH * 0.24, y: CONFIG.HORIZON_Y + 6, r: 260, alpha: 0.55 },
+    { x: CONFIG.WIDTH * 0.54, y: CONFIG.HORIZON_Y + 12, r: 340, alpha: 0.9 },
+    { x: CONFIG.WIDTH * 0.82, y: CONFIG.HORIZON_Y + 4, r: 220, alpha: 0.45 }
+  ];
+
+  for (const glow of glows) {
+    const rad = g.createRadialGradient(glow.x, glow.y, 10, glow.x, glow.y, glow.r);
+    rad.addColorStop(0, CONFIG.COLORS.volcanicCore);
+    rad.addColorStop(0.45, CONFIG.COLORS.volcanicMid);
+    rad.addColorStop(1, CONFIG.COLORS.volcanicFade);
+
+    g.save();
+    g.globalAlpha = glow.alpha;
+    g.fillStyle = rad;
+    g.fillRect(glow.x - glow.r, glow.y - glow.r, glow.r * 2, glow.r * 2);
+    g.restore();
+  }
+
+  /* Faint upper atmospheric haze stars / volcanic dust motes */
+  const rng = createSeededRng(128601);
+  for (let i = 0; i < 65; i++) {
+    const x = rng() * CONFIG.WIDTH;
+    const y = rng() * (CONFIG.HORIZON_Y * 0.72);
+    const size = rng() < 0.8 ? 1 : 1.6;
+    const alpha = 0.08 + rng() * 0.22;
+    g.fillStyle = `rgba(210, 224, 255, ${alpha.toFixed(3)})`;
+    g.fillRect(x, y, size, size);
+  }
+
+  return off;
+}
+
+function generateCliffRidge(width, baseY, minPeakH, maxPeakH, segments, seed) {
+  const rng = createSeededRng(seed);
+  const points = [{ x: -20, y: baseY }];
+
+  for (let i = 0; i <= segments; i++) {
+    const t = i / segments;
+    const x = -20 + t * (width + 40);
+    /* Frame the quarry with taller walls near the edges and a volcanic saddle in the center */
+    const edgeFactor = Math.pow(Math.abs(t - 0.5) * 2, 1.35);
+    const jagged = rng();
+    const peak = minPeakH + (maxPeakH - minPeakH) * (0.25 + 0.55 * edgeFactor + 0.35 * jagged);
+    const stepCut = i % 3 === 1 ? -14 * rng() : 0;
+    points.push({
+      x,
+      y: baseY - Math.max(24, peak + stepCut)
+    });
+  }
+
+  points.push({ x: width + 20, y: baseY });
+  return points;
+}
+
+function buildCliffLayer(options) {
+  const layerW = CONFIG.WIDTH + CONFIG.PARALLAX_MARGIN * 2;
+  const off = createOffscreenCanvas(layerW, CONFIG.HEIGHT);
+  const g = off.getContext("2d");
+
+  const points = generateCliffRidge(
+    layerW,
+    options.baseY,
+    options.minPeakH,
+    options.maxPeakH,
+    options.segments,
+    options.seed
+  );
+
+  /* Main jagged silhouette */
+  const grad = g.createLinearGradient(0, options.baseY - options.maxPeakH, 0, options.baseY);
+  grad.addColorStop(0, options.topColor);
+  grad.addColorStop(1, options.bottomColor);
+
+  g.beginPath();
+  g.moveTo(points[0].x, CONFIG.HEIGHT);
+  for (const pt of points) {
+    g.lineTo(pt.x, pt.y);
+  }
+  g.lineTo(points[points.length - 1].x, CONFIG.HEIGHT);
+  g.closePath();
+  g.fillStyle = grad;
+  g.fill();
+
+  /* Internal obsidian facet planes for glassy volcanic rock texture */
+  const rng = createSeededRng(options.seed + 77);
+  for (let i = 1; i < points.length - 2; i += 2) {
+    const a = points[i];
+    const b = points[i + 1];
+    const midX = (a.x + b.x) * 0.5 + (rng() - 0.5) * 18;
+    const dropY = Math.min(options.baseY, Math.max(a.y, b.y) + 36 + rng() * 90);
+
+    g.beginPath();
+    g.moveTo(a.x, a.y);
+    g.lineTo(b.x, b.y);
+    g.lineTo(midX, dropY);
+    g.closePath();
+    g.fillStyle = rng() > 0.45
+      ? `rgba(255, 255, 255, ${(0.015 + rng() * 0.025).toFixed(3)})`
+      : `rgba(0, 0, 0, ${(0.14 + rng() * 0.16).toFixed(3)})`;
+    g.fill();
+  }
+
+  /* Vitric rim highlight catching horizon glow / moonlight */
+  g.beginPath();
+  for (let i = 1; i < points.length - 1; i++) {
+    const pt = points[i];
+    if (i === 1) {
+      g.moveTo(pt.x, pt.y);
+    } else {
+      g.lineTo(pt.x, pt.y);
+    }
+  }
+  g.strokeStyle = options.edgeColor;
+  g.lineWidth = options.edgeWidth;
+  g.stroke();
+
+  return {
+    canvas: off,
+    parallax: options.parallax,
+    points
+  };
+}
+
+function buildFloorLayer() {
+  const off = createOffscreenCanvas(CONFIG.WIDTH, CONFIG.HEIGHT);
+  const g = off.getContext("2d");
+  const floorTop = CONFIG.HORIZON_Y;
+  const floorH = CONFIG.HEIGHT - floorTop;
+
+  /* Base volcanic glass floor gradient */
+  const floorGrad = g.createLinearGradient(0, floorTop, 0, CONFIG.HEIGHT);
+  floorGrad.addColorStop(0, "#141016");
+  floorGrad.addColorStop(0.14, CONFIG.COLORS.floorTop);
+  floorGrad.addColorStop(1, CONFIG.COLORS.floorBottom);
+  g.fillStyle = floorGrad;
+  g.fillRect(0, floorTop, CONFIG.WIDTH, floorH);
+
+  /* Reflected horizon volcanic glow */
+  const reflGrad = g.createRadialGradient(
+    CONFIG.WIDTH * 0.54,
+    floorTop + 8,
+    12,
+    CONFIG.WIDTH * 0.54,
+    floorTop + 42,
+    380
+  );
+  reflGrad.addColorStop(0, "rgba(255, 112, 48, 0.22)");
+  reflGrad.addColorStop(0.45, "rgba(184, 52, 28, 0.09)");
+  reflGrad.addColorStop(1, "rgba(8, 10, 14, 0)");
+  g.fillStyle = reflGrad;
+  g.fillRect(0, floorTop, CONFIG.WIDTH, floorH);
+
+  /* Subtle reflected silhouette from mid/near cliff ridges */
+  g.save();
+  g.beginPath();
+  g.rect(0, floorTop, CONFIG.WIDTH, floorH);
+  g.clip();
+  g.translate(0, floorTop * 2);
+  g.scale(1, -0.34);
+  g.globalAlpha = 0.22;
+  if (bgCache.cliffs[1]) {
+    g.drawImage(bgCache.cliffs[1].canvas, -CONFIG.PARALLAX_MARGIN, 0);
+  }
+  g.restore();
+
+  /* Perspective glass slab seams across the quarry floor */
+  g.save();
+  g.strokeStyle = CONFIG.COLORS.floorGrid;
+  g.lineWidth = 1;
+  const vpX = CONFIG.WIDTH / 2;
+  const vpY = floorTop - 90;
+
+  for (let i = -8; i <= 8; i++) {
+    const bottomX = vpX + i * 110;
+    g.beginPath();
+    g.moveTo(vpX + i * 24, floorTop);
+    g.lineTo(bottomX, CONFIG.HEIGHT);
+    g.stroke();
+  }
+
+  for (let row = 0; row < 7; row++) {
+    const t = Math.pow(row / 6, 1.7);
+    const y = floorTop + t * floorH;
+    g.beginPath();
+    g.moveTo(0, y + 0.5);
+    g.lineTo(CONFIG.WIDTH, y + 0.5);
+    g.stroke();
+  }
+
+  /* Glossy diagonal reflection streaks */
+  const sheen = g.createLinearGradient(0, floorTop, CONFIG.WIDTH, CONFIG.HEIGHT);
+  sheen.addColorStop(0, "rgba(130, 175, 220, 0)");
+  sheen.addColorStop(0.28, "rgba(130, 175, 220, 0.05)");
+  sheen.addColorStop(0.36, "rgba(130, 175, 220, 0)");
+  sheen.addColorStop(0.68, "rgba(255, 145, 92, 0.045)");
+  sheen.addColorStop(0.76, "rgba(255, 145, 92, 0)");
+  sheen.addColorStop(1, "rgba(92, 225, 230, 0.03)");
+  g.fillStyle = sheen;
+  g.fillRect(0, floorTop, CONFIG.WIDTH, floorH);
+
+  /* Crisp horizon glass edge */
+  const horizonLine = g.createLinearGradient(0, 0, CONFIG.WIDTH, 0);
+  horizonLine.addColorStop(0, "rgba(92, 225, 230, 0.04)");
+  horizonLine.addColorStop(0.54, "rgba(255, 138, 82, 0.34)");
+  horizonLine.addColorStop(1, "rgba(92, 225, 230, 0.04)");
+  g.strokeStyle = horizonLine;
+  g.lineWidth = 1.5;
+  g.beginPath();
+  g.moveTo(0, floorTop + 0.5);
+  g.lineTo(CONFIG.WIDTH, floorTop + 0.5);
+  g.stroke();
+
+  g.restore();
+
+  return off;
+}
+
+function initBackgroundCaches() {
+  bgCache.sky = buildSkyLayer();
+  bgCache.cliffs = [
+    buildCliffLayer({
+      baseY: CONFIG.HORIZON_Y + 6,
+      minPeakH: 85,
+      maxPeakH: 215,
+      segments: 26,
+      seed: 128611,
+      topColor: CONFIG.COLORS.cliffFarTop,
+      bottomColor: CONFIG.COLORS.cliffFarBottom,
+      edgeColor: CONFIG.COLORS.cliffEdgeFar,
+      edgeWidth: 1.2,
+      parallax: 0.28
+    }),
+    buildCliffLayer({
+      baseY: CONFIG.HORIZON_Y + 14,
+      minPeakH: 60,
+      maxPeakH: 185,
+      segments: 22,
+      seed: 128623,
+      topColor: CONFIG.COLORS.cliffMidTop,
+      bottomColor: CONFIG.COLORS.cliffMidBottom,
+      edgeColor: CONFIG.COLORS.cliffEdgeMid,
+      edgeWidth: 1.5,
+      parallax: 0.58
+    }),
+    buildCliffLayer({
+      baseY: CONFIG.HORIZON_Y + 24,
+      minPeakH: 28,
+      maxPeakH: 138,
+      segments: 18,
+      seed: 128647,
+      topColor: CONFIG.COLORS.cliffNearTop,
+      bottomColor: CONFIG.COLORS.cliffNearBottom,
+      edgeColor: CONFIG.COLORS.cliffEdgeNear,
+      edgeWidth: 1.6,
+      parallax: 0.95
+    })
+  ];
+  bgCache.floor = buildFloorLayer();
+}
+
+/* ==========================================================================
+   EMBERS
+   ========================================================================== */
+function createEmber(randomY) {
+  return {
+    x: Math.random() * CONFIG.WIDTH,
+    y: randomY ? Math.random() * CONFIG.HORIZON_Y : CONFIG.HORIZON_Y + Math.random() * 18,
+    vy: 10 + Math.random() * 24,
+    driftAmp: 6 + Math.random() * 16,
+    driftSpeed: 0.5 + Math.random() * 1.1,
+    phase: Math.random() * Math.PI * 2,
+    size: 0.9 + Math.random() * 1.6,
+    baseAlpha: 0.14 + Math.random() * 0.34,
+    hue: Math.random() < 0.7 ? "255, 138, 76" : "255, 200, 120"
+  };
+}
+
+function initEmbers() {
+  state.embers = [];
+  for (let i = 0; i < CONFIG.EMBER_COUNT; i++) {
+    state.embers.push(createEmber(true));
+  }
+}
+
+function updateEmbers(dt) {
+  for (let i = 0; i < state.embers.length; i++) {
+    const e = state.embers[i];
+    e.y -= e.vy * dt;
+    e.phase += e.driftSpeed * dt;
+    e.x += Math.sin(e.phase) * e.driftAmp * dt;
+
+    if (e.y < -12) {
+      state.embers[i] = createEmber(false);
+    } else if (e.x < -12) {
+      e.x = CONFIG.WIDTH + 10;
+    } else if (e.x > CONFIG.WIDTH + 12) {
+      e.x = -10;
+    }
+  }
+}
+
+/* ==========================================================================
+   INPUT
+   ========================================================================== */
+const input = {
+  keys: new Set(),
+  mouse: {
+    x: CONFIG.WIDTH / 2,
+    y: CONFIG.HEIGHT / 2,
+    down: false,
+    inside: false
+  }
+};
+
+function updateMousePosition(event) {
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width === 0 || rect.height === 0) return;
+
+  input.mouse.x = ((event.clientX - rect.left) / rect.width) * CONFIG.WIDTH;
+  input.mouse.y = ((event.clientY - rect.top) / rect.height) * CONFIG.HEIGHT;
+}
+
+function handleKeyDown(event) {
+  if (event.code === "F3") {
+    event.preventDefault();
+    if (!event.repeat) {
+      state.debug.showFps = !state.debug.showFps;
+    }
+    return;
+  }
+
+  input.keys.add(event.code);
+
+  if (event.repeat) return;
+
+  if (event.code === "Enter" && state.gameState === GAME_STATES.MENU) {
+    setGameState(GAME_STATES.PLAYING);
+  } else if (event.code === "Escape" || event.code === "KeyP") {
+    if (state.gameState === GAME_STATES.PLAYING) {
+      setGameState(GAME_STATES.PAUSED);
+    } else if (state.gameState === GAME_STATES.PAUSED) {
+      setGameState(GAME_STATES.PLAYING);
+    }
+  } else if (event.code === "KeyR") {
+    if (
+      state.gameState === GAME_STATES.WIN ||
+      state.gameState === GAME_STATES.LOSE ||
+      state.gameState === GAME_STATES.PAUSED
+    ) {
+      setGameState(GAME_STATES.PLAYING);
+    }
+  }
+}
+
+function bindInput() {
+  window.addEventListener("keydown", handleKeyDown);
+
+  window.addEventListener("keyup", (event) => {
+    input.keys.delete(event.code);
+  });
+
+  window.addEventListener("blur", () => {
+    input.keys.clear();
+    input.mouse.down = false;
+  });
+
+  canvas.addEventListener("pointermove", (event) => {
+    input.mouse.inside = true;
+    updateMousePosition(event);
+  });
+
+  canvas.addEventListener("pointerdown", (event) => {
+    input.mouse.inside = true;
+    input.mouse.down = true;
+    updateMousePosition(event);
+  });
+
+  window.addEventListener("pointerup", () => {
+    input.mouse.down = false;
+  });
+
+  canvas.addEventListener("pointerleave", () => {
+    input.mouse.inside = false;
+  });
+}
+
+/* ==========================================================================
+   UPDATE
+   ========================================================================== */
+function updateDebugMetrics(dt) {
+  state.debug.frameMs = dt * 1000;
+  state.debug.accumTime += dt;
+  state.debug.accumFrames += 1;
+
+  if (state.debug.accumTime >= CONFIG.FPS_SAMPLE_INTERVAL) {
+    state.debug.fps = state.debug.accumFrames / state.debug.accumTime;
+    state.debug.accumTime = 0;
+    state.debug.accumFrames = 0;
+  }
+}
+
+function updateParallax(dt) {
+  const mouseNorm = (input.mouse.x / CONFIG.WIDTH) * 2 - 1;
+  const ambientDrift = Math.sin(state.ambientTime * 0.22) * 0.28;
+  const target = (input.mouse.inside ? mouseNorm : ambientDrift) * CONFIG.PARALLAX_MARGIN * 0.72;
+  state.parallaxTargetX = Math.max(-CONFIG.PARALLAX_MARGIN, Math.min(CONFIG.PARALLAX_MARGIN, target));
+
+  const smoothing = 1 - Math.exp(-3.5 * dt);
+  state.parallaxX += (state.parallaxTargetX - state.parallaxX) * smoothing;
+}
+
+function update(dt) {
+  state.frameCount += 1;
+  state.ambientTime += dt;
+  state.stateTime += dt;
+  updateDebugMetrics(dt);
+  updateParallax(dt);
+  updateEmbers(dt);
+
+  if (state.gameState === GAME_STATES.PLAYING) {
+    state.time += dt;
+  }
+}
+
+/* ==========================================================================
+   RENDER
+   ========================================================================== */
+function renderEmbers() {
+  for (const e of state.embers) {
+    const heightRatio = 1 - Math.max(0, Math.min(1, e.y / CONFIG.HORIZON_Y));
+    const flicker = 0.7 + 0.3 * Math.sin(e.phase * 2.4);
+    const alpha = e.baseAlpha * (1 - heightRatio * 0.65) * flicker;
+    if (alpha <= 0.01) continue;
+
+    ctx.fillStyle = `rgba(${e.hue}, ${alpha.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, e.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function renderFloorShimmer() {
+  const floorTop = CONFIG.HORIZON_Y;
+  const floorH = CONFIG.HEIGHT - floorTop;
+  const pulse = 0.5 + 0.5 * Math.sin(state.ambientTime * 1.1);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, floorTop, CONFIG.WIDTH, floorH);
+  ctx.clip();
+
+  /* Gentle breathing volcanic reflection along the center of the glass floor */
+  const shimmerAlpha = 0.05 + pulse * 0.05;
+  const shimmerX = CONFIG.WIDTH * 0.54 - state.parallaxX * 0.25;
+  const rad = ctx.createRadialGradient(shimmerX, floorTop + 12, 8, shimmerX, floorTop + 26, 260);
+  rad.addColorStop(0, `rgba(255, 128, 66, ${shimmerAlpha.toFixed(3)})`);
+  rad.addColorStop(1, "rgba(255, 128, 66, 0)");
+  ctx.fillStyle = rad;
+  ctx.fillRect(0, floorTop, CONFIG.WIDTH, 130);
+
+  /* Fine horizontal glass ripples */
+  for (let i = 0; i < 6; i++) {
+    const y = floorTop + 18 + i * 28 + Math.sin(state.ambientTime * 0.7 + i) * 2;
+    const w = 130 + i * 38;
+    const x = shimmerX - w * 0.5 + Math.sin(state.ambientTime * 0.9 + i * 1.7) * 18;
+    ctx.fillStyle = `rgba(255, 162, 108, ${(0.045 - i * 0.005).toFixed(3)})`;
+    ctx.fillRect(x, y, w, 1.5);
+  }
+  ctx.restore();
+}
+
+function renderBackground() {
+  /* Pre-rendered dark sky + volcanic horizon glow */
+  ctx.drawImage(bgCache.sky, 0, 0);
+
+  /* Animated faint embers behind/around distant ridges */
+  renderEmbers();
+
+  /* 3 parallax jagged obsidian cliff layers (pre-rendered offscreen) */
+  for (const layer of bgCache.cliffs) {
+    const offsetX = -CONFIG.PARALLAX_MARGIN - state.parallaxX * layer.parallax;
+    ctx.drawImage(layer.canvas, offsetX, 0);
+  }
+
+  /* Pre-rendered glassy quarry floor + dynamic volcanic shimmer */
+  ctx.drawImage(bgCache.floor, 0, 0);
+  renderFloorShimmer();
+
+  /* Outer canvas frame */
+  ctx.strokeStyle = CONFIG.COLORS.frameStroke;
+  ctx.lineWidth = 2;
+  ctx.strokeRect(1, 1, CONFIG.WIDTH - 2, CONFIG.HEIGHT - 2);
+}
+
+function renderStateView() {
+  const cx = CONFIG.WIDTH / 2;
+  const cy = CONFIG.HEIGHT * 0.42;
+
+  let title = "G1286: OBSIDIAN POLARISCOPE";
+  let subtitle = "";
+  let accent = CONFIG.COLORS.textPrimary;
+
+  switch (state.gameState) {
+    case GAME_STATES.MENU:
+      title = "G1286: OBSIDIAN POLARISCOPE";
+      subtitle = "Press ENTER to start  •  F3 for FPS debug";
+      accent = CONFIG.COLORS.accentCyan;
+      break;
+    case GAME_STATES.PLAYING:
+      title = "STATE: PLAYING";
+      subtitle = `Active simulation time: ${state.time.toFixed(2)}s  •  P / ESC to pause`;
+      accent = CONFIG.COLORS.textPrimary;
+      break;
+    case GAME_STATES.PAUSED:
+      title = "PAUSED";
+      subtitle = "Press P / ESC to resume  •  R to restart";
+      accent = CONFIG.COLORS.accentAmber;
+      break;
+    case GAME_STATES.WIN:
+      title = "QUARRY STABILIZED — WIN";
+      subtitle = "Press R to restart";
+      accent = CONFIG.COLORS.accentSuccess;
+      break;
+    case GAME_STATES.LOSE:
+      title = "FRACTURE CASCADE — LOSE";
+      subtitle = "Press R to restart";
+      accent = CONFIG.COLORS.accentDanger;
+      break;
+  }
+
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.shadowColor = "rgba(0, 0, 0, 0.72)";
+  ctx.shadowBlur = 14;
+
+  ctx.fillStyle = accent;
+  ctx.font = '600 28px "Segoe UI", system-ui, sans-serif';
+  ctx.fillText(title, cx, cy - 14);
+
+  ctx.shadowBlur = 8;
+  ctx.fillStyle = CONFIG.COLORS.textMuted;
+  ctx.font = '400 14px "Segoe UI", system-ui, sans-serif';
+  ctx.fillText(subtitle, cx, cy + 20);
+  ctx.restore();
+}
+
+function renderDebugOverlay() {
+  if (!state.debug.showFps) return;
+
+  const boxX = 14;
+  const boxY = 14;
+  const boxW = 196;
+  const boxH = 74;
+
+  ctx.save();
+  ctx.fillStyle = CONFIG.COLORS.debugBg;
+  ctx.strokeStyle = CONFIG.COLORS.debugBorder;
+  ctx.lineWidth = 1;
+  ctx.fillRect(boxX, boxY, boxW, boxH);
+  ctx.strokeRect(boxX + 0.5, boxY + 0.5, boxW - 1, boxH - 1);
+
+  ctx.fillStyle = CONFIG.COLORS.accentCyan;
+  ctx.font = '600 13px ui-monospace, "Cascadia Mono", Consolas, monospace';
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillText(`FPS:   ${state.debug.fps.toFixed(1)}`, boxX + 12, boxY + 11);
+
+  ctx.fillStyle = CONFIG.COLORS.textPrimary;
+  ctx.fillText(`dt:    ${state.debug.frameMs.toFixed(2)} ms`, boxX + 12, boxY + 30);
+  ctx.fillText(`STATE: ${state.gameState}`, boxX + 12, boxY + 49);
+  ctx.restore();
+}
+
+function render() {
+  ctx.clearRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
+  renderBackground();
+  renderStateView();
+  renderDebugOverlay();
+}
+
+/* ==========================================================================
+   MAIN LOOP
+   ========================================================================== */
+function loop(timestamp) {
+  if (state.lastTimestamp === 0) {
+    state.lastTimestamp = timestamp;
+  }
+
+  const rawDtMs = timestamp - state.lastTimestamp;
+  const clampedDtMs = Math.min(Math.max(rawDtMs, 0), CONFIG.MAX_DT_MS);
+  const dt = clampedDtMs / 1000;
+  state.lastTimestamp = timestamp;
+
+  update(dt);
+  render();
+
+  state.rafId = window.requestAnimationFrame(loop);
+}
+
+function init() {
+  initBackgroundCaches();
+  initEmbers();
+  bindInput();
+  state.lastTimestamp = 0;
+  state.rafId = window.requestAnimationFrame(loop);
+}
+
+init();
