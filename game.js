@@ -46,6 +46,8 @@ const CONFIG = Object.freeze({
   REVEAL_LERP_SPEED: 7.5,
   BRIDGE_CONE_SAMPLES: 7,
   BRIDGE_SCAN_RATE: 0.55,
+  BRIDGE_SCAN_DECAY_RATE: 0.12,
+  BRIDGE_FLASH_DECAY_RATE: 1.5,
   BRIDGE_MIN_LIT_RATIO: 0.35,
   PROBE_SLIDE_SPEED: 11,
   PROBE_OFFSET_Y: -78,
@@ -313,6 +315,7 @@ function initBridges() {
       inLight: false,
       scanProgress: 0,
       scanned: false,
+      scanFlash: 0,
       stressPattern: null
     };
     bridge.stressPattern = generateStressPattern(bridge, 128800 + idx * 97);
@@ -1023,12 +1026,19 @@ function updateStations(dt) {
       bridge.revealAmount = Math.max(0, Math.min(1, bridge.revealAmount));
 
       /* Bridge only counts as scanning while lit by the spotlight cone AND aligned */
+      if (bridge.scanFlash > 0) {
+        bridge.scanFlash = Math.max(0, bridge.scanFlash - CONFIG.BRIDGE_FLASH_DECAY_RATE * dt);
+      }
+
       if (isPlaying && !bridge.scanned) {
         if (bridge.inLight && s.alignmentTier === "perfect") {
           bridge.scanProgress = Math.min(1, bridge.scanProgress + CONFIG.BRIDGE_SCAN_RATE * dt);
           if (bridge.scanProgress >= 1) {
             bridge.scanned = true;
+            bridge.scanFlash = 1;
           }
+        } else if (bridge.scanProgress > 0) {
+          bridge.scanProgress = Math.max(0, bridge.scanProgress - CONFIG.BRIDGE_SCAN_DECAY_RATE * dt);
         }
       }
     }
@@ -1304,12 +1314,23 @@ function renderBridgesAndPillars() {
   bridges.forEach((b, idx) => {
     ctx.save();
 
-    /* Soft under-glow beneath glass span */
-    const underGlow = ctx.createLinearGradient(0, b.y + b.h, 0, b.y + b.h + 20);
-    underGlow.addColorStop(0, b.scanned ? "rgba(94, 234, 212, 0.20)" : "rgba(92, 225, 230, 0.12)");
+    /* Soft under-glow beneath glass span (permanent soft glow once scanned) */
+    const underGlow = ctx.createLinearGradient(0, b.y + b.h, 0, b.y + b.h + (b.scanned ? 34 : 20));
+    underGlow.addColorStop(0, b.scanned ? "rgba(94, 234, 212, 0.34)" : "rgba(92, 225, 230, 0.12)");
     underGlow.addColorStop(1, "rgba(92, 225, 230, 0)");
     ctx.fillStyle = underGlow;
-    ctx.fillRect(b.x, b.y + b.h, b.w, 20);
+    ctx.fillRect(b.x, b.y + b.h, b.w, b.scanned ? 34 : 20);
+
+    if (b.scanned) {
+      /* Permanent soft outer halo around scanned bridge */
+      ctx.save();
+      ctx.strokeStyle = "rgba(94, 234, 212, 0.52)";
+      ctx.lineWidth = 2.5;
+      ctx.shadowColor = CONFIG.COLORS.accentSuccess;
+      ctx.shadowBlur = 16;
+      ctx.strokeRect(b.x - 1, b.y - 1, b.w + 2, b.h + 2);
+      ctx.restore();
+    }
 
     /* Semi-transparent glass body */
     const glassGrad = ctx.createLinearGradient(0, b.y, 0, b.y + b.h);
@@ -1390,9 +1411,23 @@ function renderBridgesAndPillars() {
     ctx.fillRect(b.x + b.w - 4, b.y - 1, 5, 2);
 
     /* Subtle dimming over bridge outside the spotlight cone */
-    if (!b.inLight) {
+    if (!b.inLight && !b.scanned) {
       ctx.fillStyle = "rgba(4, 7, 14, 0.34)";
       ctx.fillRect(b.x, b.y, b.w, b.h);
+    }
+
+    /* Success flash overlay when scan hits 100% */
+    if (b.scanFlash > 0) {
+      const f = b.scanFlash;
+      ctx.save();
+      ctx.fillStyle = `rgba(220, 255, 250, ${(f * 0.72).toFixed(3)})`;
+      ctx.fillRect(b.x - 4 * (1 - f), b.y - 4 * (1 - f), b.w + 8 * (1 - f), b.h + 8 * (1 - f));
+      ctx.strokeStyle = `rgba(94, 234, 212, ${f.toFixed(3)})`;
+      ctx.lineWidth = 3;
+      ctx.shadowColor = CONFIG.COLORS.accentSuccess;
+      ctx.shadowBlur = 24 * f;
+      ctx.strokeRect(b.x - 6 * (1 - f), b.y - 6 * (1 - f), b.w + 12 * (1 - f), b.h + 12 * (1 - f));
+      ctx.restore();
     }
 
     ctx.restore();
@@ -1408,32 +1443,63 @@ function renderBridgeStatusLabels() {
     if (!b) continue;
 
     const cx = b.x + b.w * 0.5;
-    const labelY = b.y - 14;
+    const ringY = b.y - 24;
+    const ringR = 12;
 
-    /* Small scan progress bar above bridge while scanning or scanned */
-    if (b.scanProgress > 0 && !b.scanned) {
-      const barW = 88;
-      const barH = 5;
-      const bx = cx - barW / 2;
-      const by = b.y - 9;
-      ctx.save();
-      ctx.fillStyle = "rgba(6, 10, 18, 0.85)";
-      ctx.fillRect(bx, by, barW, barH);
-      ctx.fillStyle = CONFIG.COLORS.accentSuccess;
-      ctx.fillRect(bx, by, barW * b.scanProgress, barH);
-      ctx.strokeStyle = "rgba(210, 248, 255, 0.4)";
-      ctx.lineWidth = 1;
-      ctx.strokeRect(bx + 0.5, by + 0.5, barW - 1, barH - 1);
-      ctx.restore();
-    } else if (b.scanned) {
-      ctx.save();
-      ctx.font = '600 10px ui-monospace, "Cascadia Mono", Consolas, monospace';
-      ctx.textAlign = "center";
-      ctx.textBaseline = "bottom";
-      ctx.fillStyle = CONFIG.COLORS.accentSuccess;
-      ctx.fillText("SCANNED", cx, b.y - 6);
-      ctx.restore();
+    /* Progress ring above each bridge */
+    ctx.save();
+    ctx.fillStyle = "rgba(6, 10, 18, 0.86)";
+    ctx.beginPath();
+    ctx.arc(cx, ringY, ringR + 2, 0, Math.PI * 2);
+    ctx.fill();
+
+    /* Track ring */
+    ctx.strokeStyle = "rgba(148, 178, 212, 0.24)";
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.arc(cx, ringY, ringR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    /* Filled progress arc */
+    if (b.scanProgress > 0 || b.scanned) {
+      const pct = b.scanned ? 1 : b.scanProgress;
+      ctx.strokeStyle = b.scanned
+        ? CONFIG.COLORS.accentSuccess
+        : b.inLight && s.alignmentTier === "perfect"
+          ? "#5ce1e6"
+          : CONFIG.COLORS.accentAmber;
+      ctx.lineWidth = 2.8;
+      if (b.scanned) {
+        ctx.shadowColor = CONFIG.COLORS.accentSuccess;
+        ctx.shadowBlur = 8;
+      }
+      ctx.beginPath();
+      ctx.arc(cx, ringY, ringR, -Math.PI / 2, -Math.PI / 2 + pct * Math.PI * 2);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
     }
+
+    /* Inner ring indicator: checkmark when scanned, percentage otherwise */
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    if (b.scanned) {
+      ctx.strokeStyle = CONFIG.COLORS.accentSuccess;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cx - 4.5, ringY + 0.5);
+      ctx.lineTo(cx - 1, ringY + 4);
+      ctx.lineTo(cx + 5, ringY - 3.5);
+      ctx.stroke();
+
+      ctx.font = '600 9px ui-monospace, "Cascadia Mono", Consolas, monospace';
+      ctx.fillStyle = CONFIG.COLORS.accentSuccess;
+      ctx.fillText("SCANNED", cx, ringY - ringR - 9);
+    } else {
+      ctx.font = '600 9px ui-monospace, "Cascadia Mono", Consolas, monospace';
+      ctx.fillStyle = b.scanProgress > 0 ? CONFIG.COLORS.textPrimary : CONFIG.COLORS.textMuted;
+      ctx.fillText(`${Math.round(b.scanProgress * 100)}`, cx, ringY + 0.5);
+    }
+    ctx.restore();
 
     /* "OUT OF LIGHT" indicator when aligned (close or perfect) but outside the spotlight cone */
     if (!b.inLight && !b.scanned && (s.alignmentTier === "close" || s.alignmentTier === "perfect")) {
@@ -1445,7 +1511,7 @@ function renderBridgeStatusLabels() {
       const pw = tw + 14;
       const ph = 18;
       const px = cx - pw / 2;
-      const py = labelY - ph / 2 - 4;
+      const py = ringY - ringR - ph - 8;
 
       ctx.globalAlpha = pulse;
       ctx.fillStyle = "rgba(18, 12, 6, 0.9)";
