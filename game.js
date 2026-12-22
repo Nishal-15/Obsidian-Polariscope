@@ -41,6 +41,8 @@ const CONFIG = Object.freeze({
   WHEEL_IMPULSE: 88,
   DISC_HIT_PADDING: 8,
   ALIGNMENT_FALLOFF_DEG: 42,
+  ALIGNMENT_CLOSE_THRESHOLD: 0.4,
+  ALIGNMENT_PERFECT_THRESHOLD: 0.82,
   REVEAL_LERP_SPEED: 7.5,
   PROBE_SLIDE_SPEED: 11,
   PROBE_OFFSET_Y: -78,
@@ -180,7 +182,20 @@ function computeStationAlignment(station, bridge) {
   }
 
   const alignment = Math.max(0, Math.min(1, extinction * targetMatch));
-  return { extinction, targetMatch, alignment, angleError, withinTolerance };
+  let alignmentTier = "wrong";
+  if (alignment >= CONFIG.ALIGNMENT_PERFECT_THRESHOLD) {
+    alignmentTier = "perfect";
+  } else if (alignment >= CONFIG.ALIGNMENT_CLOSE_THRESHOLD) {
+    alignmentTier = "close";
+  }
+
+  return { extinction, targetMatch, alignment, angleError, withinTolerance, alignmentTier };
+}
+
+function getTierColor(tier) {
+  if (tier === "perfect") return CONFIG.COLORS.accentSuccess;
+  if (tier === "close") return CONFIG.COLORS.accentAmber;
+  return "#64748b";
 }
 
 function initStations() {
@@ -196,7 +211,8 @@ function initStations() {
     targetMatch: 0,
     alignment: 0,
     angleError: 0,
-    withinTolerance: false
+    withinTolerance: false,
+    alignmentTier: "wrong"
   }));
 }
 
@@ -927,6 +943,7 @@ function updateStations(dt) {
     s.alignment = result.alignment;
     s.angleError = result.angleError;
     s.withinTolerance = result.withinTolerance;
+    s.alignmentTier = result.alignmentTier;
 
     if (bridge) {
       bridge.revealAmount += (s.alignment - bridge.revealAmount) * revealSmoothing;
@@ -1127,6 +1144,14 @@ function renderBridgeStressPattern(bridge) {
   }
 
   /* Crisp curved isochromatic contour loops */
+  if (reveal >= CONFIG.ALIGNMENT_PERFECT_THRESHOLD) {
+    ctx.shadowColor = "rgba(130, 250, 255, 0.85)";
+    ctx.shadowBlur = 10;
+  } else if (reveal >= CONFIG.ALIGNMENT_CLOSE_THRESHOLD) {
+    ctx.shadowColor = "rgba(244, 185, 66, 0.45)";
+    ctx.shadowBlur = 5;
+  }
+
   for (const loop of lines) {
     ctx.save();
     ctx.translate(loop.cx, loop.cy);
@@ -1134,10 +1159,11 @@ function renderBridgeStressPattern(bridge) {
     ctx.beginPath();
     ctx.ellipse(0, 0, loop.rx, loop.ry, 0, 0, Math.PI * 2);
     ctx.strokeStyle = getFringeColor(loop.hueOffset, reveal, 0.9);
-    ctx.lineWidth = loop.lineWidth;
+    ctx.lineWidth = loop.lineWidth + (reveal >= CONFIG.ALIGNMENT_PERFECT_THRESHOLD ? 0.55 : 0);
     ctx.stroke();
     ctx.restore();
   }
+  ctx.shadowBlur = 0;
 
   /* Subtle luminous wash at high reveal */
   if (reveal > 0.35) {
@@ -1272,11 +1298,23 @@ function renderBridgesAndPillars() {
 /* ==========================================================================
    POLARISCOPE STATIONS
    ========================================================================== */
-function drawFilterDisc(cx, cy, radius, angleDeg, tint, accentColor, label, isHighlighted) {
+function drawFilterDisc(cx, cy, radius, angleDeg, tint, accentColor, label, isHighlighted, pulseStrength) {
   const rad = (angleDeg * Math.PI) / 180;
+  const glowPulse = pulseStrength ? 0.5 + 0.5 * Math.sin(state.ambientTime * 5.2) : 0;
 
   ctx.save();
   ctx.translate(cx, cy);
+
+  /* Soft pulsing aura when station is close/perfectly aligned */
+  if (pulseStrength > 0) {
+    ctx.beginPath();
+    ctx.arc(0, 0, radius + 6 + glowPulse * 4, 0, Math.PI * 2);
+    ctx.strokeStyle = pulseStrength > 0.7
+      ? `rgba(94, 234, 212, ${(0.28 + glowPulse * 0.42).toFixed(3)})`
+      : `rgba(244, 185, 66, ${(0.20 + glowPulse * 0.28).toFixed(3)})`;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
 
   /* Outer vitric housing shadow & rim */
   ctx.beginPath();
@@ -1285,9 +1323,9 @@ function drawFilterDisc(cx, cy, radius, angleDeg, tint, accentColor, label, isHi
   ctx.fill();
   ctx.strokeStyle = isHighlighted ? accentColor : CONFIG.COLORS.stationEdge;
   ctx.lineWidth = isHighlighted ? 2 : 1.5;
-  if (isHighlighted) {
-    ctx.shadowColor = accentColor;
-    ctx.shadowBlur = 10;
+  if (isHighlighted || pulseStrength > 0) {
+    ctx.shadowColor = pulseStrength > 0.7 ? CONFIG.COLORS.accentSuccess : pulseStrength > 0 ? CONFIG.COLORS.accentAmber : accentColor;
+    ctx.shadowBlur = 10 + glowPulse * 8;
   }
   ctx.stroke();
   ctx.shadowBlur = 0;
@@ -1388,40 +1426,55 @@ function renderStations() {
     const targetX = bridge ? bridge.x + bridge.w * 0.5 : s.x;
     const targetY = bridge ? bridge.y + bridge.h * 0.5 : discY - 120;
     const pulse = 0.78 + 0.22 * Math.sin(state.ambientTime * 2.4 + i * 1.1);
+    const tier = s.alignmentTier;
+    const isPerfect = tier === "perfect";
+    const isClose = tier === "close";
 
     /* Beam from polarizer to bridge */
     const beamPol = ctx.createLinearGradient(polX, discY, targetX, targetY);
-    const beamBoost = 0.6 + s.extinction * 0.65;
-    beamPol.addColorStop(0, `rgba(92, 225, 230, ${Math.min(0.95, 0.42 * pulse * beamBoost).toFixed(3)})`);
-    beamPol.addColorStop(0.65, `rgba(120, 230, 245, ${Math.min(0.6, 0.14 * pulse * beamBoost).toFixed(3)})`);
-    beamPol.addColorStop(1, `rgba(92, 225, 230, ${(0.05 + s.alignment * 0.25).toFixed(3)})`);
+    const beamBoost = 0.5 + s.extinction * 0.55 + (isPerfect ? 0.55 : isClose ? 0.25 : 0);
+    const beamRgb = isPerfect ? "94, 234, 212" : isClose ? "244, 185, 66" : "100, 145, 185";
+    beamPol.addColorStop(0, `rgba(${beamRgb}, ${Math.min(0.95, 0.36 * pulse * beamBoost).toFixed(3)})`);
+    beamPol.addColorStop(0.65, `rgba(${beamRgb}, ${Math.min(0.65, 0.14 * pulse * beamBoost).toFixed(3)})`);
+    beamPol.addColorStop(1, `rgba(${beamRgb}, ${(0.04 + s.alignment * 0.34).toFixed(3)})`);
     ctx.strokeStyle = beamPol;
-    ctx.lineWidth = 4 + s.alignment * 2;
+    ctx.lineWidth = isPerfect ? 6.5 : isClose ? 4.8 : 3.2;
+    if (isPerfect) {
+      ctx.shadowColor = CONFIG.COLORS.accentSuccess;
+      ctx.shadowBlur = 14;
+    }
     ctx.beginPath();
     ctx.moveTo(polX, discY - r * 0.25);
     ctx.lineTo(targetX, targetY);
     ctx.stroke();
 
     /* Core filament */
-    ctx.strokeStyle = `rgba(220, 250, 255, ${(0.34 * pulse).toFixed(3)})`;
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = `rgba(240, 255, 255, ${(isPerfect ? 0.72 : isClose ? 0.42 : 0.18) * pulse})`;
+    ctx.lineWidth = isPerfect ? 1.8 : 1;
     ctx.stroke();
+    ctx.shadowBlur = 0;
 
     /* Beam from bridge to analyzer */
     const beamAna = ctx.createLinearGradient(targetX, targetY, anaX, discY);
-    beamAna.addColorStop(0, "rgba(192, 132, 252, 0.05)");
-    beamAna.addColorStop(0.35, `rgba(192, 132, 252, ${(0.15 * pulse).toFixed(3)})`);
-    beamAna.addColorStop(1, `rgba(192, 132, 252, ${(0.40 * pulse).toFixed(3)})`);
+    const anaRgb = isPerfect ? "160, 244, 255" : isClose ? "244, 198, 120" : "148, 118, 188";
+    beamAna.addColorStop(0, `rgba(${anaRgb}, ${(0.04 + s.alignment * 0.28).toFixed(3)})`);
+    beamAna.addColorStop(0.35, `rgba(${anaRgb}, ${(0.12 * pulse * beamBoost).toFixed(3)})`);
+    beamAna.addColorStop(1, `rgba(${anaRgb}, ${(0.34 * pulse * beamBoost).toFixed(3)})`);
     ctx.strokeStyle = beamAna;
-    ctx.lineWidth = 4;
+    ctx.lineWidth = isPerfect ? 6 : isClose ? 4.5 : 3.2;
+    if (isPerfect) {
+      ctx.shadowColor = CONFIG.COLORS.accentCyan;
+      ctx.shadowBlur = 12;
+    }
     ctx.beginPath();
     ctx.moveTo(targetX, targetY);
     ctx.lineTo(anaX, discY - r * 0.25);
     ctx.stroke();
 
-    ctx.strokeStyle = `rgba(244, 224, 255, ${(0.30 * pulse).toFixed(3)})`;
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = `rgba(244, 240, 255, ${(isPerfect ? 0.65 : isClose ? 0.36 : 0.16) * pulse})`;
+    ctx.lineWidth = isPerfect ? 1.6 : 1;
     ctx.stroke();
+    ctx.shadowBlur = 0;
 
     /* Direct horizontal cross-filter beam linking polarizer & analyzer discs */
     const crossGrad = ctx.createLinearGradient(polX, discY, anaX, discY);
@@ -1472,15 +1525,16 @@ function renderStations() {
     ctx.fillRect(anaX - 3, discY + r - 1, 6, baseY - (discY + r) + 3);
 
     /* Center station emitter node */
-    ctx.fillStyle = bridge && bridge.scanned ? CONFIG.COLORS.accentSuccess : CONFIG.COLORS.accentCyan;
+    ctx.fillStyle = getTierColor(tier);
     ctx.beginPath();
-    ctx.arc(s.x, baseY + 13, 3.2, 0, Math.PI * 2);
+    ctx.arc(s.x, baseY + 13, isPerfect ? 4.4 : 3.2, 0, Math.PI * 2);
     ctx.fill();
 
     /* Polarizer & Analyzer rotating filter discs */
     const draggingPol = input.drag.active && input.drag.stationIndex === i && input.drag.disc === "polarizer";
     const draggingAna = input.drag.active && input.drag.stationIndex === i && input.drag.disc === "analyzer";
     const isActive = i === state.activeStationIndex;
+    const pulseStrength = isPerfect ? 1 : isClose ? 0.45 : 0;
 
     drawFilterDisc(
       polX,
@@ -1490,7 +1544,8 @@ function renderStations() {
       CONFIG.COLORS.polarizerTint,
       CONFIG.COLORS.polarizerAccent,
       `P ${Math.round(wrapAngle(s.polarizerAngle))}°`,
-      draggingPol || (isActive && Math.abs(s.polarizerVel) > 1)
+      draggingPol || (isActive && Math.abs(s.polarizerVel) > 1),
+      pulseStrength
     );
     drawFilterDisc(
       anaX,
@@ -1500,7 +1555,8 @@ function renderStations() {
       CONFIG.COLORS.analyzerTint,
       CONFIG.COLORS.analyzerAccent,
       `A ${Math.round(wrapAngle(s.analyzerAngle))}°`,
-      draggingAna || (isActive && Math.abs(s.analyzerVel) > 1)
+      draggingAna || (isActive && Math.abs(s.analyzerVel) > 1),
+      pulseStrength
     );
 
     /* Active station glowing ring & label */
@@ -1730,6 +1786,8 @@ function renderAlignmentHud() {
 
   const alignPct = Math.round(active.alignment * 100);
   const extPct = Math.round(active.extinction * 100);
+  const tierColor = getTierColor(active.alignmentTier);
+  const tierLabel = active.alignmentTier.toUpperCase();
   const barX = px + 14;
   const barY = py + 52;
   const barW = panelW - 28;
@@ -1737,8 +1795,8 @@ function renderAlignmentHud() {
 
   ctx.save();
   ctx.fillStyle = "rgba(8, 12, 20, 0.84)";
-  ctx.strokeStyle = active.withinTolerance ? CONFIG.COLORS.accentSuccess : "rgba(92, 225, 230, 0.36)";
-  ctx.lineWidth = 1.2;
+  ctx.strokeStyle = active.alignmentTier === "wrong" ? "rgba(100, 116, 139, 0.55)" : tierColor;
+  ctx.lineWidth = 1.4;
   ctx.fillRect(px, py, panelW, panelH);
   ctx.strokeRect(px + 0.5, py + 0.5, panelW - 1, panelH - 1);
 
@@ -1746,10 +1804,10 @@ function renderAlignmentHud() {
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
   ctx.fillStyle = CONFIG.COLORS.textPrimary;
-  ctx.fillText(`ST-0${state.activeStationIndex + 1} ALIGNMENT`, px + 14, py + 12);
+  ctx.fillText(`ST-0${state.activeStationIndex + 1} • ${tierLabel}`, px + 14, py + 12);
 
   ctx.textAlign = "right";
-  ctx.fillStyle = active.alignment > 0.72 ? CONFIG.COLORS.accentSuccess : CONFIG.COLORS.accentCyan;
+  ctx.fillStyle = active.alignmentTier === "wrong" ? CONFIG.COLORS.textMuted : tierColor;
   ctx.fillText(`${alignPct}%`, px + panelW - 14, py + 12);
 
   ctx.font = '400 11px ui-monospace, "Cascadia Mono", Consolas, monospace';
@@ -1762,9 +1820,16 @@ function renderAlignmentHud() {
   ctx.fillRect(barX, barY, barW, barH);
 
   const barGrad = ctx.createLinearGradient(barX, 0, barX + barW, 0);
-  barGrad.addColorStop(0, "#3b82f6");
-  barGrad.addColorStop(0.5, "#5ce1e6");
-  barGrad.addColorStop(1, "#5eead4");
+  if (active.alignmentTier === "perfect") {
+    barGrad.addColorStop(0, "#5ce1e6");
+    barGrad.addColorStop(1, "#5eead4");
+  } else if (active.alignmentTier === "close") {
+    barGrad.addColorStop(0, "#d97706");
+    barGrad.addColorStop(1, "#f4b942");
+  } else {
+    barGrad.addColorStop(0, "#334155");
+    barGrad.addColorStop(1, "#64748b");
+  }
   ctx.fillStyle = barGrad;
   ctx.fillRect(barX, barY, barW * active.alignment, barH);
 
