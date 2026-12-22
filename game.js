@@ -47,6 +47,39 @@ const CONFIG = Object.freeze({
         "Rotate the filters until the lines glow",
         "Wait for the light to reach the bridge"
       ])
+    }),
+    Object.freeze({
+      id: 2,
+      name: "LEVEL 2 • SHATTERED FRACTURE",
+      objective: "Scan all 5 bridges",
+      timeLimit: 120,
+      hasCleavagePlanes: true,
+      spotlight: Object.freeze({
+        angularSpeed: 0.62,
+        halfAngleRad: 0.19,
+        sweepAmpRad: 0.82
+      }),
+      bridges: Object.freeze([
+        Object.freeze({ x: 70, y: 230, w: 156, h: 22, targetAngle: 24, tolerance: 10 }),
+        Object.freeze({ x: 248, y: 318, w: 156, h: 22, targetAngle: 68, tolerance: 9 }),
+        Object.freeze({ x: 402, y: 214, w: 156, h: 22, targetAngle: 112, tolerance: 8 }),
+        Object.freeze({ x: 556, y: 318, w: 156, h: 22, targetAngle: 146, tolerance: 9 }),
+        Object.freeze({ x: 734, y: 230, w: 156, h: 22, targetAngle: 42, tolerance: 10 })
+      ]),
+      stations: Object.freeze([
+        Object.freeze({ x: 148, y: 500, polarizerAngle: 0, analyzerAngle: 90, bridgeIndices: Object.freeze([0]) }),
+        Object.freeze({ x: 348, y: 516, polarizerAngle: 25, analyzerAngle: 115, bridgeIndices: Object.freeze([1, 2]) }),
+        Object.freeze({ x: 612, y: 516, polarizerAngle: 50, analyzerAngle: 140, bridgeIndices: Object.freeze([3]) }),
+        Object.freeze({ x: 812, y: 500, polarizerAngle: 10, analyzerAngle: 100, bridgeIndices: Object.freeze([4]) })
+      ]),
+      cleavageSchedule: Object.freeze({
+        seed: 202612,
+        count: 11,
+        firstWarnAt: 4.5,
+        interval: 10.0,
+        warningDuration: 2.3,
+        shatterDuration: 1.15
+      })
     })
   ]),
   BRIDGES: Object.freeze([
@@ -344,24 +377,31 @@ function getSpotlightConfig() {
 
 function initStations(stationDefs) {
   const defs = stationDefs || getCurrentLevel().stations || CONFIG.STATIONS;
-  stations = defs.map((def) => ({
-    x: def.x,
-    y: def.y,
-    polarizerAngle: wrapAngle(def.polarizerAngle),
-    analyzerAngle: wrapAngle(def.analyzerAngle),
-    polarizerVel: 0,
-    analyzerVel: 0,
-    bridgeIndex: def.bridgeIndex,
-    extinction: 0,
-    targetMatch: 0,
-    alignment: 0,
-    angleError: 0,
-    withinTolerance: false,
-    alignmentTier: "wrong",
-    disabledTimer: 0,
-    damaged: false,
-    sparkAccum: 0
-  }));
+  stations = defs.map((def) => {
+    const indices =
+      def.bridgeIndices && def.bridgeIndices.length > 0
+        ? Array.from(def.bridgeIndices)
+        : [def.bridgeIndex !== undefined ? def.bridgeIndex : 0];
+    return {
+      x: def.x,
+      y: def.y,
+      polarizerAngle: wrapAngle(def.polarizerAngle),
+      analyzerAngle: wrapAngle(def.analyzerAngle),
+      polarizerVel: 0,
+      analyzerVel: 0,
+      bridgeIndex: indices[0],
+      bridgeIndices: indices,
+      extinction: 0,
+      targetMatch: 0,
+      alignment: 0,
+      angleError: 0,
+      withinTolerance: false,
+      alignmentTier: "wrong",
+      disabledTimer: 0,
+      damaged: false,
+      sparkAccum: 0
+    };
+  });
 }
 
 function generateStressPattern(bridge, seed) {
@@ -755,6 +795,56 @@ function updateCleavagePlanes(dt) {
   }
 }
 
+function generateSeededCleavageSchedule(lvl) {
+  const sched = lvl && lvl.cleavageSchedule;
+  if (!sched || !sched.count) return [];
+
+  const rng = createSeededRng(sched.seed || 202612);
+  const defs = [];
+  const stationList = lvl.stations || [];
+
+  for (let i = 0; i < sched.count; i++) {
+    const warnAt = sched.firstWarnAt + i * sched.interval + (rng() - 0.5) * 1.4;
+    const aimStation = stationList.length > 0 && rng() < 0.72;
+    let startX;
+    let startY;
+    let dirX;
+    let dirY;
+    const length = 210 + rng() * 140;
+
+    if (aimStation) {
+      const target = stationList[Math.floor(rng() * stationList.length)];
+      const angle = rng() * Math.PI * 2;
+      dirX = Math.cos(angle);
+      dirY = Math.sin(angle);
+      /* Start well clear of the station so the warning telegraph gives fair reaction time */
+      const back = 95 + rng() * 65;
+      startX = Math.max(48, Math.min(CONFIG.WIDTH - 48, target.x - dirX * back));
+      startY = Math.max(190, Math.min(CONFIG.HEIGHT - 36, target.y + 18 - dirY * back));
+    } else {
+      startX = 90 + rng() * (CONFIG.WIDTH - 180);
+      startY = 230 + rng() * 290;
+      const angle = (rng() < 0.5 ? 0 : Math.PI) + (rng() - 0.5) * 0.9;
+      dirX = Math.cos(angle);
+      dirY = Math.sin(angle);
+    }
+
+    defs.push({
+      startX,
+      startY,
+      dirX,
+      dirY,
+      length,
+      warnAt: Math.max(1.5, warnAt),
+      warningDuration: sched.warningDuration || 2.3,
+      shatterDuration: sched.shatterDuration || 1.15,
+      repeatEvery: 0
+    });
+  }
+
+  return defs;
+}
+
 function loadLevel(index) {
   const clampedIndex = Math.max(0, Math.min(CONFIG.LEVELS.length - 1, index));
   const lvl = CONFIG.LEVELS[clampedIndex];
@@ -778,7 +868,12 @@ function loadLevel(index) {
 
   initBridges(lvl.bridges, clampedIndex * 503);
   initStations(lvl.stations);
-  initCleavagePlanes(lvl.hasCleavagePlanes ? lvl.cleavagePlanes : [], clampedIndex * 317);
+  const planeDefs = lvl.hasCleavagePlanes
+    ? (lvl.cleavagePlanes && lvl.cleavagePlanes.length > 0
+        ? lvl.cleavagePlanes
+        : generateSeededCleavageSchedule(lvl))
+    : [];
+  initCleavagePlanes(planeDefs, clampedIndex * 317);
 
   state.activeStationIndex = 0;
   if (stations[0]) {
@@ -1215,6 +1310,12 @@ function handleKeyDown(event) {
     state.gameState === GAME_STATES.PLAYING
   ) {
     selectStation(state.activeStationIndex + 1);
+  } else if (event.code === "Digit1" && CONFIG.LEVELS[0]) {
+    loadLevel(0);
+    if (state.gameState !== GAME_STATES.MENU) setGameState(GAME_STATES.PLAYING);
+  } else if (event.code === "Digit2" && CONFIG.LEVELS[1]) {
+    loadLevel(1);
+    if (state.gameState !== GAME_STATES.MENU) setGameState(GAME_STATES.PLAYING);
   }
 }
 
@@ -1517,22 +1618,28 @@ function updateStations(dt) {
       s.analyzerAngle = wrapAngle(s.analyzerAngle + s.analyzerVel * dt);
     }
 
-    /* Update optical alignment metrics and drive bridge stress-line reveal */
-    const bridge = bridges[s.bridgeIndex];
-    const result = computeStationAlignment(s, bridge);
-    s.extinction = result.extinction;
-    s.targetMatch = result.targetMatch;
-    s.alignment = result.alignment;
-    s.angleError = result.angleError;
-    s.withinTolerance = result.withinTolerance;
-    s.alignmentTier = result.alignmentTier;
+    /* Update optical alignment metrics and drive every bridge served by this station */
+    const served = s.bridgeIndices || [s.bridgeIndex];
+    let bestMetric = null;
 
-    if (bridge) {
+    for (let bi = 0; bi < served.length; bi++) {
+      const bridge = bridges[served[bi]];
+      if (!bridge) continue;
+
+      const result = computeStationAlignment(s, bridge);
+      if (
+        !bestMetric ||
+        (!bridge.scanned && bestMetric.scanned) ||
+        (bridge.scanned === bestMetric.scanned && result.alignment > bestMetric.result.alignment)
+      ) {
+        bestMetric = { result, scanned: bridge.scanned, bridgeIndex: served[bi] };
+      }
+
       bridge.litRatio = getBridgeLitRatio(bridge);
       bridge.inLight = bridge.litRatio >= CONFIG.BRIDGE_MIN_LIT_RATIO;
 
       /* Effective reveal still responds to alignment, but only shows inside the cone */
-      const targetReveal = s.alignment;
+      const targetReveal = result.alignment;
       bridge.revealAmount += (targetReveal - bridge.revealAmount) * revealSmoothing;
       bridge.revealAmount = Math.max(0, Math.min(1, bridge.revealAmount));
 
@@ -1542,7 +1649,7 @@ function updateStations(dt) {
       }
 
       if (isPlaying && !bridge.scanned) {
-        if (bridge.inLight && s.alignmentTier === "perfect") {
+        if (bridge.inLight && result.alignmentTier === "perfect") {
           bridge.scanProgress = Math.min(1, bridge.scanProgress + CONFIG.BRIDGE_SCAN_RATE * dt);
           if (bridge.scanProgress >= 1) {
             bridge.scanned = true;
@@ -1552,6 +1659,16 @@ function updateStations(dt) {
           bridge.scanProgress = Math.max(0, bridge.scanProgress - CONFIG.BRIDGE_SCAN_DECAY_RATE * dt);
         }
       }
+    }
+
+    if (bestMetric) {
+      s.bridgeIndex = bestMetric.bridgeIndex;
+      s.extinction = bestMetric.result.extinction;
+      s.targetMatch = bestMetric.result.targetMatch;
+      s.alignment = bestMetric.result.alignment;
+      s.angleError = bestMetric.result.angleError;
+      s.withinTolerance = bestMetric.result.withinTolerance;
+      s.alignmentTier = bestMetric.result.alignmentTier;
     }
   }
 }
@@ -1951,13 +2068,24 @@ function renderBridgesAndPillars() {
   });
 }
 
+function findStationForBridge(bridgeIndex) {
+  for (let i = 0; i < stations.length; i++) {
+    const s = stations[i];
+    if ((s.bridgeIndices || [s.bridgeIndex]).includes(bridgeIndex)) {
+      return s;
+    }
+  }
+  return null;
+}
+
 function renderBridgeStatusLabels() {
   if (state.gameState !== GAME_STATES.PLAYING) return;
 
-  for (let i = 0; i < stations.length; i++) {
-    const s = stations[i];
-    const b = bridges[s.bridgeIndex];
+  for (let i = 0; i < bridges.length; i++) {
+    const b = bridges[i];
     if (!b) continue;
+    const s = findStationForBridge(i);
+    const alignTier = s ? computeStationAlignment(s, b).alignmentTier : "wrong";
 
     const cx = b.x + b.w * 0.5;
     const ringY = b.y - 24;
@@ -1982,7 +2110,7 @@ function renderBridgeStatusLabels() {
       const pct = b.scanned ? 1 : b.scanProgress;
       ctx.strokeStyle = b.scanned
         ? CONFIG.COLORS.accentSuccess
-        : b.inLight && s.alignmentTier === "perfect"
+        : b.inLight && alignTier === "perfect"
           ? "#5ce1e6"
           : CONFIG.COLORS.accentAmber;
       ctx.lineWidth = 2.8;
@@ -2019,7 +2147,7 @@ function renderBridgeStatusLabels() {
     ctx.restore();
 
     /* "OUT OF LIGHT" indicator when aligned (close or perfect) but outside the spotlight cone */
-    if (!b.inLight && !b.scanned && (s.alignmentTier === "close" || s.alignmentTier === "perfect")) {
+    if (!b.inLight && !b.scanned && (alignTier === "close" || alignTier === "perfect")) {
       const text = "OUT OF LIGHT";
       const pulse = 0.72 + 0.28 * Math.sin(state.ambientTime * 6);
       ctx.save();
@@ -2173,59 +2301,67 @@ function renderStations() {
     ctx.fillStyle = floorGlow;
     ctx.fillRect(s.x - 68, s.y + 10, 136, 40);
 
-    /* Optical light beam path: polarizer → bridge center → analyzer */
-    const targetX = bridge ? bridge.x + bridge.w * 0.5 : s.x;
-    const targetY = bridge ? bridge.y + bridge.h * 0.5 : discY - 120;
+    /* Optical light beam path(s): polarizer → bridge center(s) → analyzer */
     const pulse = 0.78 + 0.22 * Math.sin(state.ambientTime * 2.4 + i * 1.1);
     const tier = s.alignmentTier;
     const isPerfect = tier === "perfect";
     const isClose = tier === "close";
+    const servedBridges = s.bridgeIndices || [s.bridgeIndex];
 
-    /* Beam from polarizer to bridge */
-    const beamPol = ctx.createLinearGradient(polX, discY, targetX, targetY);
-    const beamBoost = 0.5 + s.extinction * 0.55 + (isPerfect ? 0.55 : isClose ? 0.25 : 0);
-    const beamRgb = isPerfect ? "94, 234, 212" : isClose ? "244, 185, 66" : "100, 145, 185";
-    beamPol.addColorStop(0, `rgba(${beamRgb}, ${Math.min(0.95, 0.36 * pulse * beamBoost).toFixed(3)})`);
-    beamPol.addColorStop(0.65, `rgba(${beamRgb}, ${Math.min(0.65, 0.14 * pulse * beamBoost).toFixed(3)})`);
-    beamPol.addColorStop(1, `rgba(${beamRgb}, ${(0.04 + s.alignment * 0.34).toFixed(3)})`);
-    ctx.strokeStyle = beamPol;
-    ctx.lineWidth = isPerfect ? 6.5 : isClose ? 4.8 : 3.2;
-    if (isPerfect) {
-      ctx.shadowColor = CONFIG.COLORS.accentSuccess;
-      ctx.shadowBlur = 14;
+    for (let bi = 0; bi < servedBridges.length; bi++) {
+      const servedBridge = bridges[servedBridges[bi]];
+      const targetX = servedBridge ? servedBridge.x + servedBridge.w * 0.5 : s.x;
+      const targetY = servedBridge ? servedBridge.y + servedBridge.h * 0.5 : discY - 120;
+      const bm = servedBridge ? computeStationAlignment(s, servedBridge) : { alignment: s.alignment, alignmentTier: tier };
+      const bPerf = bm.alignmentTier === "perfect";
+      const bClose = bm.alignmentTier === "close";
+
+      /* Beam from polarizer to bridge */
+      const beamPol = ctx.createLinearGradient(polX, discY, targetX, targetY);
+      const beamBoost = 0.5 + s.extinction * 0.55 + (bPerf ? 0.55 : bClose ? 0.25 : 0);
+      const beamRgb = bPerf ? "94, 234, 212" : bClose ? "244, 185, 66" : "100, 145, 185";
+      beamPol.addColorStop(0, `rgba(${beamRgb}, ${Math.min(0.95, 0.36 * pulse * beamBoost).toFixed(3)})`);
+      beamPol.addColorStop(0.65, `rgba(${beamRgb}, ${Math.min(0.65, 0.14 * pulse * beamBoost).toFixed(3)})`);
+      beamPol.addColorStop(1, `rgba(${beamRgb}, ${(0.04 + bm.alignment * 0.34).toFixed(3)})`);
+      ctx.strokeStyle = beamPol;
+      ctx.lineWidth = bPerf ? 6.5 : bClose ? 4.8 : 3.2;
+      if (bPerf) {
+        ctx.shadowColor = CONFIG.COLORS.accentSuccess;
+        ctx.shadowBlur = 14;
+      }
+      ctx.beginPath();
+      ctx.moveTo(polX, discY - r * 0.25);
+      ctx.lineTo(targetX, targetY);
+      ctx.stroke();
+
+      /* Core filament */
+      ctx.strokeStyle = `rgba(240, 255, 255, ${(bPerf ? 0.72 : bClose ? 0.42 : 0.18) * pulse})`;
+      ctx.lineWidth = bPerf ? 1.8 : 1;
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+
+      /* Beam from bridge to analyzer */
+      const beamAna = ctx.createLinearGradient(targetX, targetY, anaX, discY);
+      const anaRgb = bPerf ? "160, 244, 255" : bClose ? "244, 198, 120" : "148, 118, 188";
+      beamAna.addColorStop(0, `rgba(${anaRgb}, ${(0.04 + bm.alignment * 0.28).toFixed(3)})`);
+      beamAna.addColorStop(0.35, `rgba(${anaRgb}, ${(0.12 * pulse * beamBoost).toFixed(3)})`);
+      beamAna.addColorStop(1, `rgba(${anaRgb}, ${(0.34 * pulse * beamBoost).toFixed(3)})`);
+      ctx.strokeStyle = beamAna;
+      ctx.lineWidth = bPerf ? 6 : bClose ? 4.5 : 3.2;
+      if (bPerf) {
+        ctx.shadowColor = CONFIG.COLORS.accentCyan;
+        ctx.shadowBlur = 12;
+      }
+      ctx.beginPath();
+      ctx.moveTo(targetX, targetY);
+      ctx.lineTo(anaX, discY - r * 0.25);
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(244, 240, 255, ${(bPerf ? 0.65 : bClose ? 0.36 : 0.16) * pulse})`;
+      ctx.lineWidth = bPerf ? 1.6 : 1;
+      ctx.stroke();
+      ctx.shadowBlur = 0;
     }
-    ctx.beginPath();
-    ctx.moveTo(polX, discY - r * 0.25);
-    ctx.lineTo(targetX, targetY);
-    ctx.stroke();
-
-    /* Core filament */
-    ctx.strokeStyle = `rgba(240, 255, 255, ${(isPerfect ? 0.72 : isClose ? 0.42 : 0.18) * pulse})`;
-    ctx.lineWidth = isPerfect ? 1.8 : 1;
-    ctx.stroke();
-    ctx.shadowBlur = 0;
-
-    /* Beam from bridge to analyzer */
-    const beamAna = ctx.createLinearGradient(targetX, targetY, anaX, discY);
-    const anaRgb = isPerfect ? "160, 244, 255" : isClose ? "244, 198, 120" : "148, 118, 188";
-    beamAna.addColorStop(0, `rgba(${anaRgb}, ${(0.04 + s.alignment * 0.28).toFixed(3)})`);
-    beamAna.addColorStop(0.35, `rgba(${anaRgb}, ${(0.12 * pulse * beamBoost).toFixed(3)})`);
-    beamAna.addColorStop(1, `rgba(${anaRgb}, ${(0.34 * pulse * beamBoost).toFixed(3)})`);
-    ctx.strokeStyle = beamAna;
-    ctx.lineWidth = isPerfect ? 6 : isClose ? 4.5 : 3.2;
-    if (isPerfect) {
-      ctx.shadowColor = CONFIG.COLORS.accentCyan;
-      ctx.shadowBlur = 12;
-    }
-    ctx.beginPath();
-    ctx.moveTo(targetX, targetY);
-    ctx.lineTo(anaX, discY - r * 0.25);
-    ctx.stroke();
-
-    ctx.strokeStyle = `rgba(244, 240, 255, ${(isPerfect ? 0.65 : isClose ? 0.36 : 0.16) * pulse})`;
-    ctx.lineWidth = isPerfect ? 1.6 : 1;
-    ctx.stroke();
-    ctx.shadowBlur = 0;
 
     /* Direct horizontal cross-filter beam linking polarizer & analyzer discs */
     const crossGrad = ctx.createLinearGradient(polX, discY, anaX, discY);
@@ -2734,26 +2870,59 @@ function renderHud() {
   ctx.fillStyle = CONFIG.COLORS.textMuted;
   ctx.fillText(`OBJ: ${lvl.objective}`, lx + pad, ly + 31);
 
-  /* Bridges scanned x/y + mini status pips */
+  /* Bridges scanned x/y + compact HUD progress rings for every bridge */
   const totalBridges = bridges.length;
   const scannedCount = bridges.reduce((acc, b) => acc + (b.scanned ? 1 : 0), 0);
   ctx.font = CONFIG.FONTS.hudValue;
   ctx.fillStyle = scannedCount === totalBridges ? CONFIG.COLORS.accentSuccess : CONFIG.COLORS.textPrimary;
   ctx.fillText(`BRIDGES ${scannedCount}/${totalBridges}`, lx + pad, ly + 49);
 
+  const ringSpacing = 22;
+  const hudRingR = 7.5;
   for (let i = 0; i < totalBridges; i++) {
-    const pipX = lx + lw - pad - (totalBridges - i) * 18 + 4;
-    const pipY = ly + 50;
+    const rcx = lx + lw - pad - (totalBridges - 1 - i) * ringSpacing - hudRingR;
+    const rcy = ly + 55;
     const b = bridges[i];
-    ctx.fillStyle = b.scanned
-      ? CONFIG.COLORS.accentSuccess
-      : b.scanProgress > 0
-        ? CONFIG.COLORS.accentAmber
-        : "rgba(148, 178, 212, 0.22)";
-    ctx.fillRect(pipX, pipY, 13, 9);
-    ctx.strokeStyle = "rgba(210, 248, 255, 0.35)";
-    ctx.lineWidth = 1;
-    ctx.strokeRect(pipX + 0.5, pipY + 0.5, 12, 8);
+    const pct = b.scanned ? 1 : b.scanProgress;
+
+    /* Track ring */
+    ctx.strokeStyle = "rgba(148, 178, 212, 0.26)";
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(rcx, rcy, hudRingR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    /* Progress arc */
+    if (pct > 0) {
+      ctx.strokeStyle = b.scanned
+        ? CONFIG.COLORS.accentSuccess
+        : b.inLight
+          ? "#5ce1e6"
+          : CONFIG.COLORS.accentAmber;
+      ctx.lineWidth = 2.3;
+      ctx.beginPath();
+      ctx.arc(rcx, rcy, hudRingR, -Math.PI / 2, -Math.PI / 2 + pct * Math.PI * 2);
+      ctx.stroke();
+    }
+
+    /* Checkmark or bridge index inside ring */
+    if (b.scanned) {
+      ctx.strokeStyle = CONFIG.COLORS.accentSuccess;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(rcx - 3, rcy + 0.2);
+      ctx.lineTo(rcx - 0.6, rcy + 2.6);
+      ctx.lineTo(rcx + 3.2, rcy - 2.4);
+      ctx.stroke();
+    } else {
+      ctx.font = '600 8px ui-monospace, "Cascadia Mono", Consolas, monospace';
+      ctx.fillStyle = b.scanProgress > 0 ? CONFIG.COLORS.textPrimary : CONFIG.COLORS.textMuted;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`${i + 1}`, rcx, rcy + 0.4);
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+    }
   }
 
   /* Stability meter (0–100) */
