@@ -99,6 +99,8 @@ const CONFIG = Object.freeze({
     stationBaseOffsetY: 18,
     stationBaseRadius: 38,
     stationDisableDuration: 3.2,
+    stationRepairDuration: 6.0,
+    repositionAlertDuration: 3.4,
     shakeIntensity: 9,
     shakeDecay: 24,
     hudFlashDecay: 2.8,
@@ -230,6 +232,11 @@ const state = {
   screenShake: 0,
   hudFlash: 0,
   hudNeedle: 0,
+  mustReposition: false,
+  repositionAlert: {
+    timer: 0,
+    damagedStationIndex: -1
+  },
   cleavagePlanes: [],
   shards: [],
   embers: [],
@@ -352,6 +359,7 @@ function initStations(stationDefs) {
     withinTolerance: false,
     alignmentTier: "wrong",
     disabledTimer: 0,
+    damaged: false,
     sparkAccum: 0
   }));
 }
@@ -623,6 +631,9 @@ function updateCleavagePlanes(dt) {
   if (state.hudFlash > 0) {
     state.hudFlash = Math.max(0, state.hudFlash - stabCfg.hudFlashDecay * dt);
   }
+  if (state.repositionAlert.timer > 0) {
+    state.repositionAlert.timer = Math.max(0, state.repositionAlert.timer - dt);
+  }
 
   if (!isPlaying) return;
 
@@ -681,10 +692,15 @@ function updateCleavagePlanes(dt) {
         )
       ) {
         plane.hitActiveStation = true;
-        activeStation.disabledTimer = Math.max(
-          activeStation.disabledTimer,
-          stabCfg.stationDisableDuration
-        );
+        const repairTime =
+          stabCfg.stationRepairDuration > 0
+            ? stabCfg.stationRepairDuration
+            : stabCfg.stationDisableDuration;
+        activeStation.disabledTimer = Math.max(activeStation.disabledTimer, repairTime);
+        activeStation.damaged = true;
+        state.mustReposition = true;
+        state.repositionAlert.timer = stabCfg.repositionAlertDuration;
+        state.repositionAlert.damagedStationIndex = state.activeStationIndex;
         state.screenShake = Math.max(state.screenShake, stabCfg.shakeIntensity * 1.15);
         state.hudFlash = 1;
         spawnElectricSparks(activeStation.x, activeStation.y + stabCfg.stationBaseOffsetY, 18);
@@ -750,6 +766,9 @@ function loadLevel(index) {
   state.screenShake = 0;
   state.hudFlash = 0;
   state.hudNeedle = 0;
+  state.mustReposition = false;
+  state.repositionAlert.timer = 0;
+  state.repositionAlert.damagedStationIndex = -1;
   state.hasSelectedStation = false;
   state.hasAdjustedFilter = false;
 
@@ -1202,9 +1221,17 @@ function handleKeyDown(event) {
 function selectStation(index) {
   if (stations.length === 0) return;
   const clamped = Math.max(0, Math.min(stations.length - 1, index));
+  const changed = clamped !== state.activeStationIndex;
   state.activeStationIndex = clamped;
   if (state.gameState === GAME_STATES.PLAYING) {
     state.hasSelectedStation = true;
+    const target = stations[clamped];
+    if (changed && target && target.disabledTimer <= 0) {
+      state.mustReposition = false;
+      state.repositionAlert.timer = 0;
+      /* Snap needle toward the new station's alignment so player re-aligns cleanly */
+      state.hudNeedle = target.alignment;
+    }
   }
 }
 
@@ -1441,6 +1468,10 @@ function updateStations(dt) {
       }
       if (s.disabledTimer <= 0) {
         s.sparkAccum = 0;
+        s.damaged = false;
+        if (i === state.activeStationIndex) {
+          state.mustReposition = false;
+        }
       }
     }
 
@@ -2344,8 +2375,11 @@ function renderStations() {
       }
       ctx.shadowBlur = 0;
 
-      /* Disabled warning pill */
-      const dLabel = `DISABLED ${s.disabledTimer.toFixed(1)}s`;
+      /* Disabled / repair countdown pill */
+      const dLabel =
+        CONFIG.STABILITY.stationRepairDuration > 0
+          ? `REPAIRING ${s.disabledTimer.toFixed(1)}s`
+          : "OFFLINE";
       ctx.font = CONFIG.FONTS.hudLabel;
       const dw = ctx.measureText(dLabel).width + 16;
       const dh = 18;
@@ -2847,6 +2881,58 @@ function renderHud() {
   ctx.restore();
 
   renderGuidedHints();
+  renderRepositionAlert();
+}
+
+function renderRepositionAlert() {
+  if (!state.mustReposition && state.repositionAlert.timer <= 0) return;
+
+  const pulse = 0.72 + 0.28 * Math.sin(state.ambientTime * 9.5);
+  const title = "STATION DAMAGED, REPOSITION!";
+  const sub = "Switch to another station (←/→, A/D, or click)";
+
+  ctx.save();
+  const pw = 368;
+  const ph = 52;
+  const px = (CONFIG.WIDTH - pw) / 2;
+  const py = 148;
+
+  ctx.fillStyle = "rgba(38, 8, 12, 0.92)";
+  ctx.strokeStyle = `rgba(255, 92, 119, ${(0.55 + pulse * 0.45).toFixed(3)})`;
+  ctx.lineWidth = 2;
+  ctx.shadowColor = "rgba(255, 72, 92, 0.55)";
+  ctx.shadowBlur = 16;
+  ctx.fillRect(px, py, pw, ph);
+  ctx.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
+  ctx.shadowBlur = 0;
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = CONFIG.FONTS.hudTitle;
+  ctx.fillStyle = "#ff8fa3";
+  ctx.fillText(title, CONFIG.WIDTH / 2, py + 19);
+
+  ctx.font = CONFIG.FONTS.hudLabel;
+  ctx.fillStyle = "#ffd6de";
+  ctx.fillText(sub, CONFIG.WIDTH / 2, py + 38);
+
+  /* Blinking downward chevron cue above every operational alternative station */
+  for (let i = 0; i < stations.length; i++) {
+    const s = stations[i];
+    if (i === state.activeStationIndex || s.disabledTimer > 0) continue;
+    const bob = Math.sin(state.ambientTime * 7 + i) * 4;
+    const ax = s.x;
+    const ay = s.y - 84 + bob;
+    ctx.fillStyle = `rgba(92, 225, 230, ${(0.55 + pulse * 0.45).toFixed(3)})`;
+    ctx.beginPath();
+    ctx.moveTo(ax - 7, ay - 6);
+    ctx.lineTo(ax + 7, ay - 6);
+    ctx.lineTo(ax, ay + 4);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  ctx.restore();
 }
 
 function renderGuidedHints() {
