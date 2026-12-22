@@ -28,16 +28,16 @@ const CONFIG = Object.freeze({
       id: 1,
       name: "LEVEL 1 • GUIDED CALIBRATION",
       objective: "Scan all bridges",
-      timeLimit: 90,
+      timeLimit: 120,
       hasCleavagePlanes: false,
       spotlight: Object.freeze({
-        angularSpeed: 0.24,
-        halfAngleRad: 0.34,
-        sweepAmpRad: 0.62
+        angularSpeed: 0.18,
+        halfAngleRad: 0.42,
+        sweepAmpRad: 0.56
       }),
       bridges: Object.freeze([
-        Object.freeze({ x: 168, y: 266, w: 244, h: 24, targetAngle: 32, tolerance: 20 }),
-        Object.freeze({ x: 548, y: 288, w: 244, h: 24, targetAngle: 122, tolerance: 20 })
+        Object.freeze({ x: 168, y: 266, w: 244, h: 24, targetAngle: 32, tolerance: 28 }),
+        Object.freeze({ x: 548, y: 288, w: 244, h: 24, targetAngle: 122, tolerance: 28 })
       ]),
       stations: Object.freeze([
         Object.freeze({ x: 290, y: 500, polarizerAngle: 0, analyzerAngle: 90, bridgeIndex: 0 }),
@@ -53,19 +53,19 @@ const CONFIG = Object.freeze({
       id: 2,
       name: "LEVEL 2 • SHATTERED FRACTURE",
       objective: "Scan all 5 bridges",
-      timeLimit: 120,
+      timeLimit: 150,
       hasCleavagePlanes: true,
       spotlight: Object.freeze({
-        angularSpeed: 0.62,
-        halfAngleRad: 0.19,
-        sweepAmpRad: 0.82
+        angularSpeed: 0.32,
+        halfAngleRad: 0.30,
+        sweepAmpRad: 0.72
       }),
       bridges: Object.freeze([
-        Object.freeze({ x: 70, y: 230, w: 156, h: 22, targetAngle: 24, tolerance: 10 }),
-        Object.freeze({ x: 248, y: 318, w: 156, h: 22, targetAngle: 68, tolerance: 9 }),
-        Object.freeze({ x: 402, y: 214, w: 156, h: 22, targetAngle: 112, tolerance: 8 }),
-        Object.freeze({ x: 556, y: 318, w: 156, h: 22, targetAngle: 146, tolerance: 9 }),
-        Object.freeze({ x: 734, y: 230, w: 156, h: 22, targetAngle: 42, tolerance: 10 })
+        Object.freeze({ x: 70, y: 230, w: 156, h: 22, targetAngle: 24, tolerance: 18 }),
+        Object.freeze({ x: 248, y: 318, w: 156, h: 22, targetAngle: 68, tolerance: 17 }),
+        Object.freeze({ x: 402, y: 214, w: 156, h: 22, targetAngle: 112, tolerance: 16 }),
+        Object.freeze({ x: 556, y: 318, w: 156, h: 22, targetAngle: 146, tolerance: 17 }),
+        Object.freeze({ x: 734, y: 230, w: 156, h: 22, targetAngle: 42, tolerance: 18 })
       ]),
       stations: Object.freeze([
         Object.freeze({ x: 148, y: 500, polarizerAngle: 0, analyzerAngle: 90, bridgeIndices: Object.freeze([0]) }),
@@ -75,11 +75,11 @@ const CONFIG = Object.freeze({
       ]),
       cleavageSchedule: Object.freeze({
         seed: 202612,
-        count: 11,
-        firstWarnAt: 4.5,
-        interval: 10.0,
-        warningDuration: 2.3,
-        shatterDuration: 1.15
+        count: 10,
+        firstWarnAt: 8.0,
+        interval: 14.0,
+        warningDuration: 3.0,
+        shatterDuration: 1.35
       })
     })
   ]),
@@ -101,15 +101,15 @@ const CONFIG = Object.freeze({
   FILTER_DAMPING: 9.5,
   WHEEL_IMPULSE: 88,
   DISC_HIT_PADDING: 8,
-  ALIGNMENT_FALLOFF_DEG: 42,
-  ALIGNMENT_CLOSE_THRESHOLD: 0.4,
-  ALIGNMENT_PERFECT_THRESHOLD: 0.82,
-  REVEAL_LERP_SPEED: 7.5,
+  ALIGNMENT_FALLOFF_DEG: 48,
+  ALIGNMENT_CLOSE_THRESHOLD: 0.32,
+  ALIGNMENT_PERFECT_THRESHOLD: 0.72,
+  REVEAL_LERP_SPEED: 8.0,
   BRIDGE_CONE_SAMPLES: 7,
-  BRIDGE_SCAN_RATE: 0.55,
-  BRIDGE_SCAN_DECAY_RATE: 0.12,
+  BRIDGE_SCAN_RATE: 0.85,
+  BRIDGE_SCAN_DECAY_RATE: 0.04,
   BRIDGE_FLASH_DECAY_RATE: 1.5,
-  BRIDGE_MIN_LIT_RATIO: 0.35,
+  BRIDGE_MIN_LIT_RATIO: 0.25,
   CLEAVAGE: Object.freeze({
     segments: 10,
     jitter: 9,
@@ -128,12 +128,12 @@ const CONFIG = Object.freeze({
   }),
   STABILITY: Object.freeze({
     max: 100,
-    drainPerSec: 38,
+    drainPerSec: 16,
     probeRadius: 18,
     stationBaseOffsetY: 18,
-    stationBaseRadius: 38,
-    stationDisableDuration: 3.2,
-    stationRepairDuration: 6.0,
+    stationBaseRadius: 36,
+    stationDisableDuration: 2.8,
+    stationRepairDuration: 4.5,
     repositionAlertDuration: 3.4,
     shakeIntensity: 9,
     shakeDecay: 24,
