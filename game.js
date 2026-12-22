@@ -21,6 +21,7 @@ const CONFIG = Object.freeze({
   FLOOR_Y: 454,
   PARALLAX_MARGIN: 64,
   EMBER_COUNT: 42,
+  DUST_COUNT: 34,
   PILLAR_WIDTH: 44,
   LEVELS: Object.freeze([
     Object.freeze({
@@ -274,6 +275,7 @@ const state = {
   stability: 100,
   screenShake: 0,
   hudFlash: 0,
+  transitionFade: 0,
   hudNeedle: 0,
   mustReposition: false,
   repositionAlert: {
@@ -283,6 +285,7 @@ const state = {
   cleavagePlanes: [],
   shards: [],
   embers: [],
+  dust: [],
   debug: {
     showFps: false,
     fps: 0,
@@ -960,6 +963,9 @@ function updateCleavagePlanes(dt) {
   if (state.hudFlash > 0) {
     state.hudFlash = Math.max(0, state.hudFlash - stabCfg.hudFlashDecay * dt);
   }
+  if (state.transitionFade > 0) {
+    state.transitionFade = Math.max(0, state.transitionFade - 2.35 * dt);
+  }
   if (state.repositionAlert.timer > 0) {
     state.repositionAlert.timer = Math.max(0, state.repositionAlert.timer - dt);
   }
@@ -989,6 +995,7 @@ function updateCleavagePlanes(dt) {
         plane.lastSpawnedSeg = 0;
         plane.alpha = 1;
         plane.hitActiveStation = false;
+        state.screenShake = Math.max(state.screenShake, stabCfg.shakeIntensity * 0.72);
         playShatterNoise();
         spawnShards(plane.startX, plane.startY, CONFIG.CLEAVAGE.burstShards, plane.dirX, plane.dirY);
       }
@@ -1229,6 +1236,7 @@ function setGameState(nextState) {
   state.previousState = state.gameState;
   state.gameState = nextState;
   state.stateTime = 0;
+  state.transitionFade = 0.68;
   return true;
 }
 
@@ -1549,6 +1557,37 @@ function initEmbers() {
   for (let i = 0; i < CONFIG.EMBER_COUNT; i++) {
     state.embers.push(createEmber(true));
   }
+}
+
+function initDust() {
+  state.dust = [];
+  for (let i = 0; i < CONFIG.DUST_COUNT; i++) {
+    state.dust.push({
+      x: Math.random() * CONFIG.WIDTH,
+      y: 72 + Math.random() * (CONFIG.HEIGHT - 96),
+      vx: 8 + Math.random() * 14,
+      vy: -3 + Math.random() * 6,
+      phase: Math.random() * Math.PI * 2,
+      size: 1 + Math.random() * 1.5,
+      alpha: 0.08 + Math.random() * 0.16
+    });
+  }
+}
+
+function updateDust(dt) {
+  for (const d of state.dust) {
+    d.phase += dt * 0.9;
+    d.x += (d.vx + Math.sin(d.phase) * 5) * dt;
+    d.y += (d.vy + Math.cos(d.phase * 0.8) * 3) * dt;
+    if (d.x > CONFIG.WIDTH + 8) d.x = -8;
+    if (d.y < 60) d.y = CONFIG.HEIGHT - 20;
+    else if (d.y > CONFIG.HEIGHT - 16) d.y = 64;
+  }
+}
+
+function easeOutCubic(t) {
+  const c = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - c, 3);
 }
 
 function updateEmbers(dt) {
@@ -2084,6 +2123,7 @@ function update(dt) {
   updateDebugMetrics(dt);
   updateParallax(dt);
   updateEmbers(dt);
+  updateDust(dt);
   updateStations(dt);
   updateProbe(dt);
   updateSpotlight(dt);
@@ -2127,6 +2167,26 @@ function update(dt) {
 /* ==========================================================================
    RENDER
    ========================================================================== */
+function renderDustMotes() {
+  if (state.dust.length === 0) return;
+
+  ctx.save();
+  for (const d of state.dust) {
+    const inCone = isPointInSpotlight(d.x, d.y, 0.04);
+    const twinkle = 0.7 + 0.3 * Math.sin(d.phase * 1.8);
+    const alpha = d.alpha * twinkle * (inCone ? 2.6 : 0.75);
+    if (alpha <= 0.015) continue;
+
+    ctx.fillStyle = inCone
+      ? `rgba(215, 246, 255, ${Math.min(0.65, alpha).toFixed(3)})`
+      : `rgba(170, 195, 225, ${Math.min(0.32, alpha).toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(d.x, d.y, inCone ? d.size * 1.25 : d.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
 function renderEmbers() {
   for (const e of state.embers) {
     const heightRatio = 1 - Math.max(0, Math.min(1, e.y / CONFIG.HORIZON_Y));
@@ -2324,7 +2384,7 @@ function renderBridgeStressPattern(bridge) {
   }
   ctx.shadowBlur = 0;
 
-  /* Subtle luminous wash at high reveal */
+  /* Subtle luminous wash + spectral shimmer sweep at high reveal */
   if (reveal > 0.35) {
     const washAlpha = (reveal - 0.35) * 0.24;
     const wash = ctx.createLinearGradient(0, 0, bridge.w, 0);
@@ -2335,6 +2395,24 @@ function renderBridgeStressPattern(bridge) {
     wash.addColorStop(1, `hsla(210, 95%, 64%, ${washAlpha.toFixed(3)})`);
     ctx.fillStyle = wash;
     ctx.fillRect(0, 0, bridge.w, bridge.h);
+
+    /* Animated iridescent spectral shimmer band glinting across aligned glass */
+    const isPerf = reveal >= CONFIG.ALIGNMENT_PERFECT_THRESHOLD;
+    const speed = isPerf ? 0.65 : 0.38;
+    const sweep = ((state.ambientTime * speed + bridge.targetAngle * 0.01) % 1.4) - 0.2;
+    const sx = sweep * bridge.w;
+    const shimGrad = ctx.createLinearGradient(sx - 44, 0, sx + 44, bridge.h);
+    const sa = (isPerf ? 0.42 : 0.22) * reveal;
+    const baseHue = (state.ambientTime * 68 + bridge.targetAngle) % 360;
+    shimGrad.addColorStop(0, "rgba(255, 255, 255, 0)");
+    shimGrad.addColorStop(0.35, `hsla(${baseHue.toFixed(0)}, 96%, 72%, ${sa.toFixed(3)})`);
+    shimGrad.addColorStop(0.5, `rgba(255, 255, 255, ${(sa * 0.95).toFixed(3)})`);
+    shimGrad.addColorStop(0.65, `hsla(${((baseHue + 110) % 360).toFixed(0)}, 96%, 70%, ${sa.toFixed(3)})`);
+    shimGrad.addColorStop(1, "rgba(255, 255, 255, 0)");
+    ctx.globalCompositeOperation = "screen";
+    ctx.fillStyle = shimGrad;
+    ctx.fillRect(0, 0, bridge.w, bridge.h);
+    ctx.globalCompositeOperation = "source-over";
   }
 
   ctx.restore();
@@ -3218,13 +3296,16 @@ function renderLevelIntroCard() {
   if (!state.levelIntro.active) return;
 
   const lvl = getCurrentLevel();
+  const ease = easeOutCubic(state.levelIntro.timer / 0.3);
+  const slideY = (1 - ease) * 18;
   const cx = CONFIG.WIDTH / 2;
   const pw = 500;
   const ph = 248;
   const px = cx - pw / 2;
-  const py = (CONFIG.HEIGHT - ph) / 2 - 12;
+  const py = (CONFIG.HEIGHT - ph) / 2 - 12 + slideY;
 
   ctx.save();
+  ctx.globalAlpha = 0.25 + ease * 0.75;
   ctx.fillStyle = "rgba(4, 6, 12, 0.62)";
   ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
 
@@ -3322,6 +3403,7 @@ function drawStarIcon(cx, cy, outerR, filled, fillColor) {
 }
 
 function renderEndOverlay() {
+  const ease = easeOutCubic(state.stateTime / 0.26);
   const cx = CONFIG.WIDTH / 2;
   const isWin = state.gameState === GAME_STATES.WIN;
   const title = isWin ? "QUARRY STABILIZED — WIN" : "FRACTURE CASCADE — LOSE";
@@ -3341,9 +3423,10 @@ function renderEndOverlay() {
   const pw = 432;
   const ph = hasNext ? 356 : 312;
   const px = cx - pw / 2;
-  const py = (CONFIG.HEIGHT - ph) / 2;
+  const py = (CONFIG.HEIGHT - ph) / 2 + (1 - ease) * 20;
 
   ctx.save();
+  ctx.globalAlpha = 0.2 + ease * 0.8;
   drawHudPanel(px, py, pw, ph, accent);
 
   ctx.textAlign = "center";
@@ -4043,13 +4126,13 @@ function renderSpotlightAndMask() {
   /* Composite darkness mask over the quarry scene */
   ctx.drawImage(maskCanvas, 0, 0);
 
-  /* 2. Draw soft additive volumetric light beam */
+  /* 2. Draw soft additive volumetric light beam + spotlight bloom */
   ctx.save();
   ctx.globalCompositeOperation = "screen";
   const beamGrad = ctx.createLinearGradient(px, py, endX, endY);
-  beamGrad.addColorStop(0, "rgba(255, 240, 200, 0.28)");
-  beamGrad.addColorStop(0.28, "rgba(180, 232, 255, 0.12)");
-  beamGrad.addColorStop(0.75, "rgba(130, 210, 245, 0.05)");
+  beamGrad.addColorStop(0, "rgba(255, 240, 200, 0.34)");
+  beamGrad.addColorStop(0.28, "rgba(180, 232, 255, 0.14)");
+  beamGrad.addColorStop(0.75, "rgba(130, 210, 245, 0.06)");
   beamGrad.addColorStop(1, "rgba(92, 225, 230, 0)");
 
   ctx.fillStyle = beamGrad;
@@ -4058,6 +4141,16 @@ function renderSpotlightAndMask() {
   ctx.lineTo(leftX, leftY);
   ctx.lineTo(rightX, rightY);
   ctx.closePath();
+  ctx.fill();
+
+  /* Diffused atmospheric bloom around the cone aperture */
+  const lampBloom = ctx.createRadialGradient(px, py + 12, 4, px, py + 12, 118);
+  lampBloom.addColorStop(0, "rgba(255, 244, 206, 0.42)");
+  lampBloom.addColorStop(0.32, "rgba(255, 206, 130, 0.16)");
+  lampBloom.addColorStop(1, "rgba(255, 190, 100, 0)");
+  ctx.fillStyle = lampBloom;
+  ctx.beginPath();
+  ctx.arc(px, py + 12, 118, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
 
@@ -4345,6 +4438,7 @@ function render() {
   renderStations();
   renderProbe();
   renderSpotlightAndMask();
+  renderDustMotes();
   renderCleavagePlanes();
   renderShards();
   renderBridgeStatusLabels();
@@ -4363,6 +4457,14 @@ function render() {
   renderHud();
   renderMuteButton();
   renderDebugOverlay();
+
+  /* Smooth dip-fade between game states */
+  if (state.transitionFade > 0.01) {
+    ctx.save();
+    ctx.fillStyle = `rgba(5, 7, 12, ${state.transitionFade.toFixed(3)})`;
+    ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
+    ctx.restore();
+  }
 }
 
 /* ==========================================================================
@@ -4388,6 +4490,7 @@ function init() {
   state.unlockedLevel = loadUnlockedLevel();
   initBackgroundCaches();
   initEmbers();
+  initDust();
   loadLevel(0);
   bindInput();
   state.lastTimestamp = 0;
