@@ -292,6 +292,285 @@ const state = {
   }
 };
 
+/* Procedural Web Audio engine (no external assets) */
+const audio = {
+  ctx: null,
+  masterGain: null,
+  noiseBuffer: null,
+  humOsc: null,
+  humHarmonic: null,
+  humGain: null,
+  muted: false,
+  tickCooldown: 0,
+  alarmCooldown: 0
+};
+
+function initAudio() {
+  if (audio.ctx) return true;
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return false;
+
+  try {
+    const actx = new AudioCtx();
+    const master = actx.createGain();
+    master.gain.value = audio.muted ? 0 : 0.55;
+    master.connect(actx.destination);
+
+    /* Cached white noise buffer for filtered glass/rock shatter bursts */
+    const sampleRate = actx.sampleRate;
+    const len = Math.floor(sampleRate * 1.2);
+    const buffer = actx.createBuffer(1, len, sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+
+    /* Continuous soft alignment hum (fundamental + quiet harmonic) */
+    const humGain = actx.createGain();
+    humGain.gain.value = 0;
+    humGain.connect(master);
+
+    const humOsc = actx.createOscillator();
+    humOsc.type = "sine";
+    humOsc.frequency.value = 110;
+    humOsc.connect(humGain);
+    humOsc.start();
+
+    const humHarmGain = actx.createGain();
+    humHarmGain.gain.value = 0.28;
+    humHarmGain.connect(humGain);
+
+    const humHarmonic = actx.createOscillator();
+    humHarmonic.type = "triangle";
+    humHarmonic.frequency.value = 165;
+    humHarmonic.connect(humHarmGain);
+    humHarmonic.start();
+
+    audio.ctx = actx;
+    audio.masterGain = master;
+    audio.noiseBuffer = buffer;
+    audio.humOsc = humOsc;
+    audio.humHarmonic = humHarmonic;
+    audio.humGain = humGain;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function resumeAudio() {
+  if (!initAudio()) return;
+  if (audio.ctx && audio.ctx.state === "suspended") {
+    audio.ctx.resume().catch(() => {});
+  }
+}
+
+function toggleMute() {
+  resumeAudio();
+  audio.muted = !audio.muted;
+  if (audio.ctx && audio.masterGain) {
+    const now = audio.ctx.currentTime;
+    audio.masterGain.gain.cancelScheduledValues(now);
+    audio.masterGain.gain.setTargetAtTime(audio.muted ? 0 : 0.55, now, 0.03);
+  }
+}
+
+function playGlassChime() {
+  if (!audio.ctx || audio.muted || audio.ctx.state !== "running") return;
+  const now = audio.ctx.currentTime;
+  const notes = [1046.5, 1318.5, 1568.0, 2093.0];
+  notes.forEach((freq, i) => {
+    const t = now + i * 0.055;
+    const osc = audio.ctx.createOscillator();
+    const g = audio.ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.14 - i * 0.02, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.65);
+    osc.connect(g);
+    g.connect(audio.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.7);
+  });
+}
+
+function playCrackTick(urgency = 0.5) {
+  if (!audio.ctx || audio.muted || audio.ctx.state !== "running") return;
+  const now = audio.ctx.currentTime;
+  const osc = audio.ctx.createOscillator();
+  const g = audio.ctx.createGain();
+  osc.type = "triangle";
+  const baseFreq = 680 + urgency * 760;
+  osc.frequency.setValueAtTime(baseFreq, now);
+  osc.frequency.exponentialRampToValueAtTime(baseFreq * 0.6, now + 0.045);
+  g.gain.setValueAtTime(0.0001, now);
+  g.gain.exponentialRampToValueAtTime(0.08 + urgency * 0.05, now + 0.005);
+  g.gain.exponentialRampToValueAtTime(0.0001, now + 0.06);
+  osc.connect(g);
+  g.connect(audio.masterGain);
+  osc.start(now);
+  osc.stop(now + 0.065);
+}
+
+function playShatterNoise() {
+  if (!audio.ctx || !audio.noiseBuffer || audio.muted || audio.ctx.state !== "running") return;
+  const now = audio.ctx.currentTime;
+
+  /* Filtered white noise crack burst */
+  const src = audio.ctx.createBufferSource();
+  src.buffer = audio.noiseBuffer;
+
+  const filter = audio.ctx.createBiquadFilter();
+  filter.type = "bandpass";
+  filter.frequency.setValueAtTime(2400, now);
+  filter.frequency.exponentialRampToValueAtTime(420, now + 0.42);
+  filter.Q.value = 1.4;
+
+  const g = audio.ctx.createGain();
+  g.gain.setValueAtTime(0.001, now);
+  g.gain.exponentialRampToValueAtTime(0.32, now + 0.015);
+  g.gain.exponentialRampToValueAtTime(0.0001, now + 0.46);
+
+  src.connect(filter);
+  filter.connect(g);
+  g.connect(audio.masterGain);
+  src.start(now);
+  src.stop(now + 0.48);
+
+  /* High glassy shard tinkles */
+  for (let i = 0; i < 3; i++) {
+    const t = now + i * 0.045;
+    const osc = audio.ctx.createOscillator();
+    const og = audio.ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(2200 + Math.random() * 1400, t);
+    og.gain.setValueAtTime(0.001, t);
+    og.gain.exponentialRampToValueAtTime(0.055, t + 0.006);
+    og.gain.exponentialRampToValueAtTime(0.0001, t + 0.14);
+    osc.connect(og);
+    og.connect(audio.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.15);
+  }
+}
+
+function playLowAlarm() {
+  if (!audio.ctx || audio.muted || audio.ctx.state !== "running") return;
+  const now = audio.ctx.currentTime;
+  const osc = audio.ctx.createOscillator();
+  const filter = audio.ctx.createBiquadFilter();
+  const g = audio.ctx.createGain();
+  osc.type = "sawtooth";
+  osc.frequency.setValueAtTime(146.8, now);
+  osc.frequency.linearRampToValueAtTime(110, now + 0.24);
+  filter.type = "lowpass";
+  filter.frequency.value = 420;
+  g.gain.setValueAtTime(0.0001, now);
+  g.gain.exponentialRampToValueAtTime(0.11, now + 0.025);
+  g.gain.exponentialRampToValueAtTime(0.0001, now + 0.26);
+  osc.connect(filter);
+  filter.connect(g);
+  g.connect(audio.masterGain);
+  osc.start(now);
+  osc.stop(now + 0.28);
+}
+
+function playWinJingle() {
+  if (!audio.ctx || audio.muted || audio.ctx.state !== "running") return;
+  const now = audio.ctx.currentTime;
+  const chord = [523.25, 659.25, 783.99, 1046.5];
+  chord.forEach((freq, i) => {
+    const t = now + i * 0.09;
+    const osc = audio.ctx.createOscillator();
+    const g = audio.ctx.createGain();
+    osc.type = "triangle";
+    osc.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.16, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.72);
+    osc.connect(g);
+    g.connect(audio.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.76);
+  });
+}
+
+function playLoseJingle() {
+  if (!audio.ctx || audio.muted || audio.ctx.state !== "running") return;
+  const now = audio.ctx.currentTime;
+  const notes = [293.66, 261.63, 220.0, 174.61];
+  notes.forEach((freq, i) => {
+    const t = now + i * 0.13;
+    const osc = audio.ctx.createOscillator();
+    const filter = audio.ctx.createBiquadFilter();
+    const g = audio.ctx.createGain();
+    osc.type = "sawtooth";
+    osc.frequency.setValueAtTime(freq, t);
+    filter.type = "lowpass";
+    filter.frequency.value = 520 - i * 80;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.12, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.42);
+    osc.connect(filter);
+    filter.connect(g);
+    g.connect(audio.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.45);
+  });
+}
+
+function updateAudio(dt) {
+  if (!audio.ctx || !audio.humGain || !audio.humOsc || !audio.humHarmonic) return;
+  const now = audio.ctx.currentTime;
+  const activePlay = state.gameState === GAME_STATES.PLAYING && !state.levelIntro.active;
+
+  if (!activePlay || audio.muted || audio.ctx.state !== "running") {
+    audio.humGain.gain.setTargetAtTime(0, now, 0.08);
+    audio.tickCooldown = 0;
+    audio.alarmCooldown = 0;
+    return;
+  }
+
+  /* Continuous hum rises in pitch & presence with active station alignment */
+  const active = stations[state.activeStationIndex];
+  const align = active ? Math.max(0, Math.min(1, active.alignment)) : 0;
+  const humFreq = 108 + align * 224;
+  const targetGain = 0.015 + align * 0.085;
+  audio.humOsc.frequency.setTargetAtTime(humFreq, now, 0.05);
+  audio.humHarmonic.frequency.setTargetAtTime(humFreq * 1.5, now, 0.05);
+  audio.humGain.gain.setTargetAtTime(targetGain, now, 0.06);
+
+  /* Crack warning tick accelerating toward shatter */
+  let maxUrgency = -1;
+  for (const plane of state.cleavagePlanes) {
+    if (plane.phase === "warning") {
+      const u = Math.max(0, Math.min(1, plane.timer / Math.max(0.05, plane.warningDuration)));
+      if (u > maxUrgency) maxUrgency = u;
+    }
+  }
+  if (maxUrgency >= 0) {
+    audio.tickCooldown -= dt;
+    if (audio.tickCooldown <= 0) {
+      playCrackTick(maxUrgency);
+      audio.tickCooldown = Math.max(0.14, 0.56 - maxUrgency * 0.4);
+    }
+  } else {
+    audio.tickCooldown = 0;
+  }
+
+  /* Low stability warning alarm pulse */
+  if (state.stability > 0 && state.stability <= 30) {
+    audio.alarmCooldown -= dt;
+    if (audio.alarmCooldown <= 0) {
+      playLowAlarm();
+      audio.alarmCooldown = state.stability <= 15 ? 0.65 : 1.15;
+    }
+  } else {
+    audio.alarmCooldown = 0;
+  }
+}
+
 /* Offscreen caches for static background layers */
 const bgCache = {
   sky: null,
@@ -710,6 +989,7 @@ function updateCleavagePlanes(dt) {
         plane.lastSpawnedSeg = 0;
         plane.alpha = 1;
         plane.hitActiveStation = false;
+        playShatterNoise();
         spawnShards(plane.startX, plane.startY, CONFIG.CLEAVAGE.burstShards, plane.dirX, plane.dirY);
       }
     } else if (plane.phase === "shattering") {
@@ -1316,6 +1596,13 @@ function updateMousePosition(event) {
 }
 
 function handleKeyDown(event) {
+  resumeAudio();
+
+  if (event.code === "KeyK" && !event.repeat) {
+    toggleMute();
+    return;
+  }
+
   if (event.code === "F3") {
     event.preventDefault();
     if (!event.repeat) {
@@ -1511,6 +1798,7 @@ function bindInput() {
   });
 
   canvas.addEventListener("pointerdown", (event) => {
+    resumeAudio();
     input.mouse.inside = true;
     input.mouse.down = true;
     updateMousePosition(event);
@@ -1757,6 +2045,7 @@ function updateStations(dt) {
           if (bridge.scanProgress >= 1) {
             bridge.scanned = true;
             bridge.scanFlash = 1;
+            playGlassChime();
           }
         } else if (bridge.scanProgress > 0) {
           bridge.scanProgress = Math.max(0, bridge.scanProgress - CONFIG.BRIDGE_SCAN_DECAY_RATE * dt);
@@ -1799,6 +2088,7 @@ function update(dt) {
   updateProbe(dt);
   updateSpotlight(dt);
   updateCleavagePlanes(dt);
+  updateAudio(dt);
 
   if (state.gameState === GAME_STATES.PLAYING) {
     if (state.levelIntro.active) {
@@ -1813,14 +2103,17 @@ function update(dt) {
         if (state.levelIndex + 1 < CONFIG.LEVELS.length) {
           saveUnlockedLevel(state.levelIndex + 2);
         }
+        playWinJingle();
         setGameState(GAME_STATES.WIN);
       } else if (state.stability <= 0) {
         state.stability = 0;
         state.loseReason = "STABILITY DEPLETED";
+        playLoseJingle();
         setGameState(GAME_STATES.LOSE);
       } else if (state.levelTimeRemaining <= 0) {
         state.levelTimeRemaining = 0;
         state.loseReason = "TIMER EXPIRED";
+        playLoseJingle();
         setGameState(GAME_STATES.LOSE);
       }
     }
@@ -3971,6 +4264,71 @@ function renderShards() {
   ctx.restore();
 }
 
+function renderMuteButton() {
+  const bw = 64;
+  const bh = 24;
+  const bx = CONFIG.WIDTH - CONFIG.HUD.margin - bw;
+  const by = CONFIG.HUD.hintBarY;
+  const hovered = state.hoveredButtonId === "btn-mute";
+  const accent = audio.muted ? CONFIG.COLORS.accentDanger : CONFIG.COLORS.accentCyan;
+
+  state.uiButtons.push({
+    id: "btn-mute",
+    x: bx,
+    y: by,
+    w: bw,
+    h: bh,
+    disabled: false,
+    onClick: () => toggleMute()
+  });
+
+  ctx.save();
+  ctx.fillStyle = hovered ? "rgba(24, 34, 52, 0.92)" : "rgba(6, 10, 18, 0.82)";
+  ctx.strokeStyle = hovered ? accent : "rgba(148, 178, 212, 0.32)";
+  ctx.lineWidth = 1;
+  ctx.fillRect(bx, by, bw, bh);
+  ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+
+  /* Crisp vector speaker icon */
+  const sx = bx + 11;
+  const sy = by + bh / 2;
+  ctx.fillStyle = audio.muted ? CONFIG.COLORS.textMuted : CONFIG.COLORS.accentCyan;
+  ctx.beginPath();
+  ctx.moveTo(sx, sy - 3);
+  ctx.lineTo(sx + 4, sy - 3);
+  ctx.lineTo(sx + 8, sy - 6.5);
+  ctx.lineTo(sx + 8, sy + 6.5);
+  ctx.lineTo(sx + 4, sy + 3);
+  ctx.lineTo(sx, sy + 3);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = audio.muted ? CONFIG.COLORS.accentDanger : CONFIG.COLORS.accentCyan;
+  ctx.lineWidth = 1.4;
+  if (audio.muted) {
+    ctx.beginPath();
+    ctx.moveTo(sx + 11, sy - 3.5);
+    ctx.lineTo(sx + 17, sy + 3.5);
+    ctx.moveTo(sx + 17, sy - 3.5);
+    ctx.lineTo(sx + 11, sy + 3.5);
+    ctx.stroke();
+  } else {
+    ctx.beginPath();
+    ctx.arc(sx + 9.5, sy, 3.8, -0.75, 0.75);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(sx + 9.5, sy, 6.8, -0.65, 0.65);
+    ctx.stroke();
+  }
+
+  ctx.font = CONFIG.FONTS.hudLabel;
+  ctx.fillStyle = audio.muted ? CONFIG.COLORS.accentDanger : CONFIG.COLORS.textPrimary;
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  ctx.fillText(audio.muted ? "OFF" : "K", bx + bw - 8, sy + 0.5);
+  ctx.restore();
+}
+
 function render() {
   state.uiButtons = [];
   ctx.clearRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
@@ -4003,6 +4361,7 @@ function render() {
 
   renderStateView();
   renderHud();
+  renderMuteButton();
   renderDebugOverlay();
 }
 
