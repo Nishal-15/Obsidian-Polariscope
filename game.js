@@ -267,6 +267,7 @@ const state = {
   },
   uiButtons: [],
   hoveredButtonId: null,
+  loseReason: "",
   levelTimeRemaining: 90,
   hasSelectedStation: false,
   hasAdjustedFilter: false,
@@ -865,16 +866,19 @@ function loadLevel(index) {
   state.screenShake = 0;
   state.hudFlash = 0;
   state.hudNeedle = 0;
+  state.loseReason = "";
   state.mustReposition = false;
   state.repositionAlert.timer = 0;
   state.repositionAlert.damagedStationIndex = -1;
   state.hasSelectedStation = false;
   state.hasAdjustedFilter = false;
 
+  input.keys.clear();
   input.drag.active = false;
   input.drag.stationIndex = -1;
   input.drag.disc = null;
 
+  initEmbers();
   initBridges(lvl.bridges, clampedIndex * 503);
   initStations(lvl.stations);
   const planeDefs = lvl.hasCleavagePlanes
@@ -1361,6 +1365,20 @@ function handleKeyDown(event) {
       resetLevel();
       setGameState(GAME_STATES.PLAYING);
     }
+  } else if (event.code === "KeyN") {
+    if (state.gameState === GAME_STATES.WIN && state.levelIndex + 1 < CONFIG.LEVELS.length) {
+      startLevel(state.levelIndex + 1, true);
+    }
+  } else if (event.code === "KeyM") {
+    if (
+      state.gameState === GAME_STATES.WIN ||
+      state.gameState === GAME_STATES.LOSE ||
+      state.gameState === GAME_STATES.PAUSED
+    ) {
+      loadLevel(state.levelIndex);
+      state.levelIntro.active = false;
+      setGameState(GAME_STATES.MENU);
+    }
   } else if (
     (event.code === "ArrowLeft" || event.code === "KeyA") &&
     state.gameState === GAME_STATES.PLAYING &&
@@ -1796,6 +1814,14 @@ function update(dt) {
           saveUnlockedLevel(state.levelIndex + 2);
         }
         setGameState(GAME_STATES.WIN);
+      } else if (state.stability <= 0) {
+        state.stability = 0;
+        state.loseReason = "STABILITY DEPLETED";
+        setGameState(GAME_STATES.LOSE);
+      } else if (state.levelTimeRemaining <= 0) {
+        state.levelTimeRemaining = 0;
+        state.loseReason = "TIMER EXPIRED";
+        setGameState(GAME_STATES.LOSE);
       }
     }
     const active = stations[state.activeStationIndex];
@@ -2960,6 +2986,151 @@ function renderLevelIntroCard() {
   });
 }
 
+function computeStarRating() {
+  if (state.gameState !== GAME_STATES.WIN) return 0;
+  const lvl = getCurrentLevel();
+  const timeRatio = lvl.timeLimit > 0 ? state.levelTimeRemaining / lvl.timeLimit : 0;
+  let stars = 1;
+  if (state.stability >= 60) stars += 1;
+  if (timeRatio >= 0.35) stars += 1;
+  return stars;
+}
+
+function drawStarIcon(cx, cy, outerR, filled, fillColor) {
+  const innerR = outerR * 0.45;
+  ctx.save();
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const angle = -Math.PI / 2 + (i * Math.PI) / 5;
+    const r = i % 2 === 0 ? outerR : innerR;
+    const px = cx + Math.cos(angle) * r;
+    const py = cy + Math.sin(angle) * r;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  if (filled) {
+    ctx.fillStyle = fillColor;
+    ctx.shadowColor = fillColor;
+    ctx.shadowBlur = 12;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "#fff7d6";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = "rgba(148, 178, 212, 0.14)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(148, 178, 212, 0.4)";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function renderEndOverlay() {
+  const cx = CONFIG.WIDTH / 2;
+  const isWin = state.gameState === GAME_STATES.WIN;
+  const title = isWin ? "QUARRY STABILIZED — WIN" : "FRACTURE CASCADE — LOSE";
+  const accent = isWin ? CONFIG.COLORS.accentSuccess : CONFIG.COLORS.accentDanger;
+  const hasNext = isWin && state.levelIndex + 1 < CONFIG.LEVELS.length;
+  const subtitle = isWin
+    ? hasNext
+      ? "Level 2 Unlocked! Proceed or replay."
+      : "All fracture zones calibrated."
+    : state.loseReason || "Bridge calibration failed.";
+
+  const totalBridges = bridges.length;
+  const scannedCount = bridges.reduce((acc, b) => acc + (b.scanned ? 1 : 0), 0);
+  const stabilityLeft = Math.round(Math.max(0, Math.min(CONFIG.STABILITY.max, state.stability)));
+  const stars = computeStarRating();
+
+  const pw = 432;
+  const ph = hasNext ? 356 : 312;
+  const px = cx - pw / 2;
+  const py = (CONFIG.HEIGHT - ph) / 2;
+
+  ctx.save();
+  drawHudPanel(px, py, pw, ph, accent);
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.shadowColor = "rgba(0, 0, 0, 0.72)";
+  ctx.shadowBlur = 10;
+  ctx.fillStyle = accent;
+  ctx.font = CONFIG.FONTS.title;
+  ctx.fillText(title, cx, py + 42);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = CONFIG.COLORS.textMuted;
+  ctx.font = CONFIG.FONTS.subtitle;
+  ctx.fillText(subtitle, cx, py + 72);
+
+  /* Star rating row */
+  const starY = py + 114;
+  for (let i = 0; i < 3; i++) {
+    drawStarIcon(cx + (i - 1) * 44, starY, 15, i < stars, "#fbbf24");
+  }
+
+  /* Stats grid */
+  const stats = [
+    ["TIME", formatTimer(state.time)],
+    ["BRIDGES", `${scannedCount}/${totalBridges}`],
+    ["STABILITY", `${stabilityLeft}%`],
+    ["RATING", `${stars}/3 ★`]
+  ];
+  const cellW = (pw - 48) / 2;
+  const startY = py + 148;
+  stats.forEach(([label, val], idx) => {
+    const col = idx % 2;
+    const row = Math.floor(idx / 2);
+    const sx = px + 24 + col * cellW;
+    const sy = startY + row * 40;
+
+    ctx.fillStyle = "rgba(12, 18, 30, 0.72)";
+    ctx.strokeStyle = "rgba(148, 178, 212, 0.2)";
+    ctx.lineWidth = 1;
+    ctx.fillRect(sx + 4, sy, cellW - 8, 32);
+    ctx.strokeRect(sx + 4.5, sy + 0.5, cellW - 9, 31);
+
+    ctx.textAlign = "left";
+    ctx.font = CONFIG.FONTS.hudLabel;
+    ctx.fillStyle = CONFIG.COLORS.textMuted;
+    ctx.fillText(label, sx + 14, sy + 16);
+
+    ctx.textAlign = "right";
+    ctx.font = CONFIG.FONTS.hudValue;
+    ctx.fillStyle = CONFIG.COLORS.textPrimary;
+    ctx.fillText(val, sx + cellW - 14, sy + 16);
+  });
+  ctx.restore();
+
+  let btnY = py + 240;
+  if (hasNext) {
+    drawUiButton("btn-next", cx - 115, btnY, 230, 36, "NEXT LEVEL (N)", {
+      primary: true,
+      accent: CONFIG.COLORS.accentSuccess,
+      onClick: () => startLevel(state.levelIndex + 1, true)
+    });
+    btnY += 44;
+  }
+
+  drawUiButton("btn-end-restart", cx - 115, btnY, 110, 34, "RESTART (R)", {
+    primary: !isWin,
+    onClick: () => {
+      resetLevel();
+      setGameState(GAME_STATES.PLAYING);
+    }
+  });
+  drawUiButton("btn-end-menu", cx + 5, btnY, 110, 34, "MENU (M)", {
+    onClick: () => {
+      loadLevel(state.levelIndex);
+      state.levelIntro.active = false;
+      setGameState(GAME_STATES.MENU);
+    }
+  });
+}
+
 function renderStateView() {
   /* Active gameplay uses HUD panels (plus optional level-intro card) */
   if (state.gameState === GAME_STATES.PLAYING) {
@@ -3005,54 +3176,17 @@ function renderStateView() {
         setGameState(GAME_STATES.PLAYING);
       }
     });
-    drawUiButton("btn-menu", cx - 105, py + 174, 210, 34, "MAIN MENU", {
-      onClick: () => setGameState(GAME_STATES.MENU)
+    drawUiButton("btn-menu", cx - 105, py + 174, 210, 34, "MAIN MENU (M)", {
+      onClick: () => {
+        loadLevel(state.levelIndex);
+        state.levelIntro.active = false;
+        setGameState(GAME_STATES.MENU);
+      }
     });
     return;
   }
 
-  const cy = CONFIG.HEIGHT * 0.34;
-  const isWin = state.gameState === GAME_STATES.WIN;
-  const title = isWin ? "QUARRY STABILIZED — WIN" : "FRACTURE CASCADE — LOSE";
-  const accent = isWin ? CONFIG.COLORS.accentSuccess : CONFIG.COLORS.accentDanger;
-  const subtitle = isWin
-    ? state.levelIndex + 1 < CONFIG.LEVELS.length
-      ? "Level 2 Unlocked! Proceed or replay."
-      : "All fracture zones calibrated."
-    : "Press R to restart";
-
-  ctx.save();
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.shadowColor = "rgba(0, 0, 0, 0.72)";
-  ctx.shadowBlur = 14;
-  ctx.fillStyle = accent;
-  ctx.font = CONFIG.FONTS.title;
-  ctx.fillText(title, cx, cy - 14);
-  ctx.shadowBlur = 8;
-  ctx.fillStyle = CONFIG.COLORS.textMuted;
-  ctx.font = CONFIG.FONTS.subtitle;
-  ctx.fillText(subtitle, cx, cy + 20);
-  ctx.restore();
-
-  if (isWin && state.levelIndex + 1 < CONFIG.LEVELS.length) {
-    drawUiButton("btn-next", cx - 110, cy + 56, 220, 40, "NEXT LEVEL", {
-      primary: true,
-      accent: CONFIG.COLORS.accentSuccess,
-      onClick: () => startLevel(state.levelIndex + 1, true)
-    });
-  }
-
-  drawUiButton("btn-end-restart", cx - 110, cy + 108, 220, 36, "RESTART (R)", {
-    primary: !isWin,
-    onClick: () => {
-      resetLevel();
-      setGameState(GAME_STATES.PLAYING);
-    }
-  });
-  drawUiButton("btn-end-menu", cx - 110, cy + 154, 220, 34, "MAIN MENU", {
-    onClick: () => setGameState(GAME_STATES.MENU)
-  });
+  renderEndOverlay();
 }
 
 function renderDebugOverlay() {
