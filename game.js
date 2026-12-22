@@ -40,6 +40,8 @@ const CONFIG = Object.freeze({
   FILTER_DAMPING: 9.5,
   WHEEL_IMPULSE: 88,
   DISC_HIT_PADDING: 8,
+  ALIGNMENT_FALLOFF_DEG: 42,
+  REVEAL_LERP_SPEED: 7.5,
   PROBE_SLIDE_SPEED: 11,
   PROBE_OFFSET_Y: -78,
   STATION_HIT_RADIUS_X: 64,
@@ -146,6 +148,41 @@ function shortestAngleDelta(fromDeg, toDeg) {
   return diff;
 }
 
+function axialAngleDiff(aDeg, bDeg) {
+  const mod = ((aDeg - bDeg) % 180 + 180) % 180;
+  return Math.min(mod, 180 - mod);
+}
+
+function computeStationAlignment(station, bridge) {
+  if (!bridge) {
+    return { extinction: 0, targetMatch: 0, alignment: 0, angleError: 180, withinTolerance: false };
+  }
+
+  /* Crossed polarizers (≈ 90° difference) maximize photoelastic extinction */
+  const crossDeltaRad = ((station.analyzerAngle - station.polarizerAngle) * Math.PI) / 180;
+  const sinVal = Math.sin(crossDeltaRad);
+  const extinction = sinVal * sinVal; // 1.0 at 90° / 270°, 0.0 at 0° / 180°
+
+  /* Match polarizer axis to bridge targetAngle (180°-periodic) within tolerance */
+  const angleError = axialAngleDiff(station.polarizerAngle, bridge.targetAngle);
+  const withinTolerance = angleError <= bridge.tolerance;
+
+  let targetMatch = 0;
+  if (withinTolerance) {
+    /* Smoothly approach 1.0 inside tolerance window */
+    const normalized = angleError / Math.max(1, bridge.tolerance);
+    targetMatch = 0.72 + (1 - normalized * normalized) * 0.28;
+  } else {
+    /* Gradual falloff outside tolerance so player gets live visual feedback */
+    const over = angleError - bridge.tolerance;
+    const falloff = Math.max(0, 1 - over / CONFIG.ALIGNMENT_FALLOFF_DEG);
+    targetMatch = falloff * falloff * 0.72;
+  }
+
+  const alignment = Math.max(0, Math.min(1, extinction * targetMatch));
+  return { extinction, targetMatch, alignment, angleError, withinTolerance };
+}
+
 function initStations() {
   stations = CONFIG.STATIONS.map((def) => ({
     x: def.x,
@@ -154,7 +191,12 @@ function initStations() {
     analyzerAngle: wrapAngle(def.analyzerAngle),
     polarizerVel: 0,
     analyzerVel: 0,
-    bridgeIndex: def.bridgeIndex
+    bridgeIndex: def.bridgeIndex,
+    extinction: 0,
+    targetMatch: 0,
+    alignment: 0,
+    angleError: 0,
+    withinTolerance: false
   }));
 }
 
@@ -838,6 +880,7 @@ function updateProbe(dt) {
 function updateStations(dt) {
   const isPlaying = state.gameState === GAME_STATES.PLAYING;
   const damp = Math.exp(-CONFIG.FILTER_DAMPING * dt);
+  const revealSmoothing = 1 - Math.exp(-CONFIG.REVEAL_LERP_SPEED * dt);
 
   for (let i = 0; i < stations.length; i++) {
     const s = stations[i];
@@ -874,6 +917,20 @@ function updateStations(dt) {
         if (Math.abs(s.analyzerVel) < 0.25) s.analyzerVel = 0;
       }
       s.analyzerAngle = wrapAngle(s.analyzerAngle + s.analyzerVel * dt);
+    }
+
+    /* Update optical alignment metrics and drive bridge stress-line reveal */
+    const bridge = bridges[s.bridgeIndex];
+    const result = computeStationAlignment(s, bridge);
+    s.extinction = result.extinction;
+    s.targetMatch = result.targetMatch;
+    s.alignment = result.alignment;
+    s.angleError = result.angleError;
+    s.withinTolerance = result.withinTolerance;
+
+    if (bridge) {
+      bridge.revealAmount += (s.alignment - bridge.revealAmount) * revealSmoothing;
+      bridge.revealAmount = Math.max(0, Math.min(1, bridge.revealAmount));
     }
   }
 }
@@ -1334,11 +1391,12 @@ function renderStations() {
 
     /* Beam from polarizer to bridge */
     const beamPol = ctx.createLinearGradient(polX, discY, targetX, targetY);
-    beamPol.addColorStop(0, `rgba(92, 225, 230, ${(0.42 * pulse).toFixed(3)})`);
-    beamPol.addColorStop(0.65, `rgba(120, 230, 245, ${(0.14 * pulse).toFixed(3)})`);
-    beamPol.addColorStop(1, "rgba(92, 225, 230, 0.05)");
+    const beamBoost = 0.6 + s.extinction * 0.65;
+    beamPol.addColorStop(0, `rgba(92, 225, 230, ${Math.min(0.95, 0.42 * pulse * beamBoost).toFixed(3)})`);
+    beamPol.addColorStop(0.65, `rgba(120, 230, 245, ${Math.min(0.6, 0.14 * pulse * beamBoost).toFixed(3)})`);
+    beamPol.addColorStop(1, `rgba(92, 225, 230, ${(0.05 + s.alignment * 0.25).toFixed(3)})`);
     ctx.strokeStyle = beamPol;
-    ctx.lineWidth = 4;
+    ctx.lineWidth = 4 + s.alignment * 2;
     ctx.beginPath();
     ctx.moveTo(polX, discY - r * 0.25);
     ctx.lineTo(targetX, targetY);
@@ -1659,6 +1717,63 @@ function renderDebugOverlay() {
   ctx.restore();
 }
 
+function renderAlignmentHud() {
+  if (state.gameState !== GAME_STATES.PLAYING) return;
+  const active = stations[state.activeStationIndex];
+  const bridge = active ? bridges[active.bridgeIndex] : null;
+  if (!active || !bridge) return;
+
+  const panelW = 286;
+  const panelH = 80;
+  const px = CONFIG.WIDTH - panelW - 14;
+  const py = 14;
+
+  const alignPct = Math.round(active.alignment * 100);
+  const extPct = Math.round(active.extinction * 100);
+  const barX = px + 14;
+  const barY = py + 52;
+  const barW = panelW - 28;
+  const barH = 12;
+
+  ctx.save();
+  ctx.fillStyle = "rgba(8, 12, 20, 0.84)";
+  ctx.strokeStyle = active.withinTolerance ? CONFIG.COLORS.accentSuccess : "rgba(92, 225, 230, 0.36)";
+  ctx.lineWidth = 1.2;
+  ctx.fillRect(px, py, panelW, panelH);
+  ctx.strokeRect(px + 0.5, py + 0.5, panelW - 1, panelH - 1);
+
+  ctx.font = '600 12px ui-monospace, "Cascadia Mono", Consolas, monospace';
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillStyle = CONFIG.COLORS.textPrimary;
+  ctx.fillText(`ST-0${state.activeStationIndex + 1} ALIGNMENT`, px + 14, py + 12);
+
+  ctx.textAlign = "right";
+  ctx.fillStyle = active.alignment > 0.72 ? CONFIG.COLORS.accentSuccess : CONFIG.COLORS.accentCyan;
+  ctx.fillText(`${alignPct}%`, px + panelW - 14, py + 12);
+
+  ctx.font = '400 11px ui-monospace, "Cascadia Mono", Consolas, monospace';
+  ctx.textAlign = "left";
+  ctx.fillStyle = CONFIG.COLORS.textMuted;
+  ctx.fillText(`Crossed ext: ${extPct}%  •  Err: ${Math.round(active.angleError)}°`, px + 14, py + 31);
+
+  /* Alignment meter bar */
+  ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+  ctx.fillRect(barX, barY, barW, barH);
+
+  const barGrad = ctx.createLinearGradient(barX, 0, barX + barW, 0);
+  barGrad.addColorStop(0, "#3b82f6");
+  barGrad.addColorStop(0.5, "#5ce1e6");
+  barGrad.addColorStop(1, "#5eead4");
+  ctx.fillStyle = barGrad;
+  ctx.fillRect(barX, barY, barW * active.alignment, barH);
+
+  ctx.strokeStyle = "rgba(210, 248, 255, 0.35)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(barX + 0.5, barY + 0.5, barW - 1, barH - 1);
+  ctx.restore();
+}
+
 function render() {
   ctx.clearRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
   renderBackground();
@@ -1666,6 +1781,7 @@ function render() {
   renderStations();
   renderProbe();
   renderStateView();
+  renderAlignmentHud();
   renderDebugOverlay();
 }
 
