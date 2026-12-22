@@ -1,6 +1,40 @@
 "use strict";
 
 /* ==========================================================================
+   G1286: OBSIDIAN POLARISCOPE
+   --------------------------------------------------------------------------
+   HOW TO PLAY
+   Operate vitric-edge polariscope stations inside a volcanic glass quarry.
+   Cross the polarizer and analyzer filters (near 90° apart) and match each
+   bridge's hidden stress angle to reveal its spectral fringe lines. Bridges
+   only fill their scan ring while illuminated by the rotating overhead
+   spotlight cone. In Level 2, watch for flickering cleavage plane warnings
+   and reposition before cracks shatter a station base.
+
+   CONTROLS (KEYBOARD & MOUSE)
+   - ← / → or A / D or Click station   : Select polariscope station
+   - Q / E or Drag polarizer disc        : Rotate polarizer filter
+   - Z / C or Wheel or Drag analyzer disc: Rotate analyzer filter
+   - P / Esc                             : Pause / resume game
+   - K or Speaker icon                   : Mute / unmute audio
+   - R                                   : Instant restart level
+   - N                                   : Next level (on win screen)
+   - M                                   : Return to main menu
+   - Enter / Space                       : Start / dismiss intro card
+   - 1 / 2                               : Switch between Level 1 & Level 2
+
+   WIN / LOSE CONDITIONS
+   - WIN : Scan all bridges before the level timer runs out.
+           (Clearing Level 1 unlocks Level 2.)
+   - LOSE: Stability reaches 0% or the timer expires.
+
+   SCOPE
+   Two levels, keyboard & mouse input, procedural Web Audio & Canvas art
+   (zero libraries, zero external assets), clear win/lose states, instant
+   restart.
+   ========================================================================== */
+
+/* ==========================================================================
    CONFIG
    ========================================================================== */
 const GAME_STATES = Object.freeze({
@@ -16,7 +50,6 @@ const CONFIG = Object.freeze({
   HEIGHT: 640,
   MAX_DT_MS: 50,
   MAX_DT: 0.05,
-  FPS_SAMPLE_INTERVAL: 0.25,
   HORIZON_Y: 430,
   FLOOR_Y: 454,
   PARALLAX_MARGIN: 64,
@@ -179,11 +212,10 @@ const CONFIG = Object.freeze({
     gaugeNeedleSmooth: 10,
     hintBarY: 604,
     hintBarH: 24,
-    hintText: "←/→ or A/D: Station   •   Q/E: Polarizer   •   Z/C / Wheel / Drag: Analyzer   •   P/ESC: Pause   •   F3: FPS",
+    hintText: "←/→ or A/D: Station   •   Q/E: Polarizer   •   Z/C / Wheel / Drag: Analyzer   •   P/ESC: Pause   •   K: Mute",
     panelBg: "rgba(6, 10, 18, 0.84)",
     panelBorder: "rgba(148, 178, 212, 0.34)",
-    trackBg: "rgba(255, 255, 255, 0.08)",
-    debugOffsetY: 130
+    trackBg: "rgba(255, 255, 255, 0.08)"
   }),
   COLORS: Object.freeze({
     skyTop: "#05060a",
@@ -225,9 +257,7 @@ const CONFIG = Object.freeze({
     accentCyan: "#5ce1e6",
     accentAmber: "#f4b942",
     accentDanger: "#ff5c77",
-    accentSuccess: "#5eead4",
-    debugBg: "rgba(7, 9, 14, 0.82)",
-    debugBorder: "rgba(92, 225, 230, 0.35)"
+    accentSuccess: "#5eead4"
   })
 });
 
@@ -285,14 +315,7 @@ const state = {
   cleavagePlanes: [],
   shards: [],
   embers: [],
-  dust: [],
-  debug: {
-    showFps: false,
-    fps: 0,
-    frameMs: 0,
-    accumTime: 0,
-    accumFrames: 0
-  }
+  dust: []
 };
 
 /* Procedural Web Audio engine (no external assets) */
@@ -1152,6 +1175,7 @@ function loadLevel(index) {
   state.stability = CONFIG.STABILITY.max;
   state.screenShake = 0;
   state.hudFlash = 0;
+  state.transitionFade = 0;
   state.hudNeedle = 0;
   state.loseReason = "";
   state.mustReposition = false;
@@ -1159,13 +1183,23 @@ function loadLevel(index) {
   state.repositionAlert.damagedStationIndex = -1;
   state.hasSelectedStation = false;
   state.hasAdjustedFilter = false;
+  state.levelIntro.timer = 0;
+  state.stateTime = 0;
+  state.lastTimestamp = 0;
+
+  audio.tickCooldown = 0;
+  audio.alarmCooldown = 0;
 
   input.keys.clear();
+  input.mouse.down = false;
   input.drag.active = false;
   input.drag.stationIndex = -1;
   input.drag.disc = null;
 
+  state.shards.length = 0;
+  state.cleavagePlanes.length = 0;
   initEmbers();
+  initDust();
   initBridges(lvl.bridges, clampedIndex * 503);
   initStations(lvl.stations);
   const planeDefs = lvl.hasCleavagePlanes
@@ -1642,14 +1676,6 @@ function handleKeyDown(event) {
     return;
   }
 
-  if (event.code === "F3") {
-    event.preventDefault();
-    if (!event.repeat) {
-      state.debug.showFps = !state.debug.showFps;
-    }
-    return;
-  }
-
   input.keys.add(event.code);
 
   if (event.repeat) return;
@@ -1809,6 +1835,36 @@ function bindInput() {
     input.drag.active = false;
     input.drag.stationIndex = -1;
     input.drag.disc = null;
+    for (const s of stations) {
+      s.polarizerVel = 0;
+      s.analyzerVel = 0;
+    }
+    state.lastTimestamp = 0;
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      input.keys.clear();
+      input.mouse.down = false;
+      input.drag.active = false;
+      input.drag.stationIndex = -1;
+      input.drag.disc = null;
+      for (const s of stations) {
+        s.polarizerVel = 0;
+        s.analyzerVel = 0;
+      }
+      state.lastTimestamp = 0;
+      if (state.gameState === GAME_STATES.PLAYING && !state.levelIntro.active) {
+        setGameState(GAME_STATES.PAUSED);
+      }
+    }
+  });
+
+  window.addEventListener("resize", () => {
+    input.drag.active = false;
+    input.drag.stationIndex = -1;
+    input.drag.disc = null;
+    updateHoveredUiButton();
   });
 
   canvas.addEventListener("pointermove", (event) => {
@@ -1901,18 +1957,6 @@ function bindInput() {
 /* ==========================================================================
    UPDATE
    ========================================================================== */
-function updateDebugMetrics(dt) {
-  state.debug.frameMs = dt * 1000;
-  state.debug.accumTime += dt;
-  state.debug.accumFrames += 1;
-
-  if (state.debug.accumTime >= CONFIG.FPS_SAMPLE_INTERVAL) {
-    state.debug.fps = state.debug.accumFrames / state.debug.accumTime;
-    state.debug.accumTime = 0;
-    state.debug.accumFrames = 0;
-  }
-}
-
 function updateParallax(dt) {
   const mouseNorm = (input.mouse.x / CONFIG.WIDTH) * 2 - 1;
   const ambientDrift = Math.sin(state.ambientTime * 0.22) * 0.28;
@@ -1942,10 +1986,15 @@ function isPointInSpotlight(x, y, marginRad = 0) {
   const distSq = dx * dx + dy * dy;
   if (distSq > cfg.length * cfg.length) return false;
 
+  /* Exact angular difference in radians, safe across the 0/360° (±π) boundary */
   const pointAngle = Math.atan2(dy, dx);
-  const diff = Math.abs(shortestAngleDelta((state.spotlight.angle * 180) / Math.PI, (pointAngle * 180) / Math.PI));
-  const allowedDeg = ((cfg.halfAngleRad + marginRad) * 180) / Math.PI;
-  return diff <= allowedDeg;
+  const diffRad = Math.abs(
+    Math.atan2(
+      Math.sin(pointAngle - state.spotlight.angle),
+      Math.cos(pointAngle - state.spotlight.angle)
+    )
+  );
+  return diffRad <= cfg.halfAngleRad + marginRad;
 }
 
 function getBridgeLitRatio(bridge) {
@@ -2120,7 +2169,6 @@ function update(dt) {
   state.frameCount += 1;
   state.ambientTime += dt;
   state.stateTime += dt;
-  updateDebugMetrics(dt);
   updateParallax(dt);
   updateEmbers(dt);
   updateDust(dt);
@@ -3565,36 +3613,6 @@ function renderStateView() {
   renderEndOverlay();
 }
 
-function renderDebugOverlay() {
-  if (!state.debug.showFps) return;
-
-  const boxX = CONFIG.HUD.margin;
-  const boxY =
-    state.gameState === GAME_STATES.PLAYING
-      ? CONFIG.HUD.debugOffsetY
-      : CONFIG.HUD.margin;
-  const boxW = 196;
-  const boxH = 74;
-
-  ctx.save();
-  ctx.fillStyle = CONFIG.COLORS.debugBg;
-  ctx.strokeStyle = CONFIG.COLORS.debugBorder;
-  ctx.lineWidth = 1;
-  ctx.fillRect(boxX, boxY, boxW, boxH);
-  ctx.strokeRect(boxX + 0.5, boxY + 0.5, boxW - 1, boxH - 1);
-
-  ctx.fillStyle = CONFIG.COLORS.accentCyan;
-  ctx.font = CONFIG.FONTS.debug;
-  ctx.textAlign = "left";
-  ctx.textBaseline = "top";
-  ctx.fillText(`FPS:   ${state.debug.fps.toFixed(1)}`, boxX + 12, boxY + 11);
-
-  ctx.fillStyle = CONFIG.COLORS.textPrimary;
-  ctx.fillText(`dt:    ${state.debug.frameMs.toFixed(2)} ms`, boxX + 12, boxY + 30);
-  ctx.fillText(`STATE: ${state.gameState}`, boxX + 12, boxY + 49);
-  ctx.restore();
-}
-
 function formatTimer(seconds) {
   const whole = Math.max(0, Math.floor(seconds));
   const mins = Math.floor(whole / 60);
@@ -4456,7 +4474,6 @@ function render() {
   renderStateView();
   renderHud();
   renderMuteButton();
-  renderDebugOverlay();
 
   /* Smooth dip-fade between game states */
   if (state.transitionFade > 0.01) {
