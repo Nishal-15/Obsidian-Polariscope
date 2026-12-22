@@ -27,6 +27,14 @@ const CONFIG = Object.freeze({
     Object.freeze({ x: 368, y: 312, w: 224, h: 24, targetAngle: 74, tolerance: 12 }),
     Object.freeze({ x: 624, y: 256, w: 224, h: 24, targetAngle: 128, tolerance: 12 })
   ]),
+  STATIONS: Object.freeze([
+    Object.freeze({ x: 224, y: 492, polarizerAngle: 0, analyzerAngle: 90, bridgeIndex: 0 }),
+    Object.freeze({ x: 480, y: 516, polarizerAngle: 20, analyzerAngle: 110, bridgeIndex: 1 }),
+    Object.freeze({ x: 736, y: 492, polarizerAngle: 45, analyzerAngle: 135, bridgeIndex: 2 })
+  ]),
+  STATION_DISC_RADIUS: 22,
+  STATION_ANALYZER_OFFSET_X: 34,
+  STATION_POLARIZER_OFFSET_X: -34,
   COLORS: Object.freeze({
     skyTop: "#05060a",
     skyMid: "#0d0f18",
@@ -56,6 +64,12 @@ const CONFIG = Object.freeze({
     glassBottom: "rgba(42, 92, 138, 0.20)",
     glassEdgeBright: "rgba(210, 248, 255, 0.78)",
     glassEdgeBottom: "rgba(92, 225, 230, 0.42)",
+    stationBody: "#161b26",
+    stationEdge: "rgba(182, 236, 255, 0.55)",
+    polarizerTint: "rgba(92, 225, 230, 0.24)",
+    polarizerAccent: "#5ce1e6",
+    analyzerTint: "rgba(192, 132, 252, 0.22)",
+    analyzerAccent: "#c084fc",
     textPrimary: "#e6e9f0",
     textMuted: "#8d98ad",
     accentCyan: "#5ce1e6",
@@ -103,6 +117,19 @@ const bgCache = {
 
 /* Transparent obsidian-glass bridges spanning between rock pillars */
 let bridges = [];
+
+/* Vitric-edge polariscope stations near each bridge */
+let stations = [];
+
+function initStations() {
+  stations = CONFIG.STATIONS.map((def) => ({
+    x: def.x,
+    y: def.y,
+    polarizerAngle: def.polarizerAngle,
+    analyzerAngle: def.analyzerAngle,
+    bridgeIndex: def.bridgeIndex
+  }));
+}
 
 function generateStressPattern(bridge, seed) {
   const rng = createSeededRng(seed);
@@ -981,6 +1008,232 @@ function renderBridgesAndPillars() {
   });
 }
 
+/* ==========================================================================
+   POLARISCOPE STATIONS
+   ========================================================================== */
+function drawFilterDisc(cx, cy, radius, angleDeg, tint, accentColor, label) {
+  const rad = (angleDeg * Math.PI) / 180;
+
+  ctx.save();
+  ctx.translate(cx, cy);
+
+  /* Outer vitric housing shadow & rim */
+  ctx.beginPath();
+  ctx.arc(0, 0, radius + 3, 0, Math.PI * 2);
+  ctx.fillStyle = "rgba(6, 9, 14, 0.85)";
+  ctx.fill();
+  ctx.strokeStyle = CONFIG.COLORS.stationEdge;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  /* Translucent optical glass lens */
+  const lensGrad = ctx.createRadialGradient(-radius * 0.3, -radius * 0.3, 2, 0, 0, radius);
+  lensGrad.addColorStop(0, "rgba(255, 255, 255, 0.22)");
+  lensGrad.addColorStop(0.55, tint);
+  lensGrad.addColorStop(1, "rgba(8, 14, 24, 0.68)");
+  ctx.beginPath();
+  ctx.arc(0, 0, radius, 0, Math.PI * 2);
+  ctx.fillStyle = lensGrad;
+  ctx.fill();
+
+  /* Angle tick marks around the bezel (every 30 deg, longer at 90 deg) */
+  for (let deg = 0; deg < 360; deg += 30) {
+    const a = (deg * Math.PI) / 180;
+    const isMajor = deg % 90 === 0;
+    const inner = radius - (isMajor ? 6 : 3.5);
+    const outer = radius - 0.5;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * inner, Math.sin(a) * inner);
+    ctx.lineTo(Math.cos(a) * outer, Math.sin(a) * outer);
+    ctx.strokeStyle = isMajor ? "rgba(226, 244, 255, 0.82)" : "rgba(180, 210, 235, 0.38)";
+    ctx.lineWidth = isMajor ? 1.4 : 1;
+    ctx.stroke();
+  }
+
+  /* Polarization grating lines inside disc, rotated by angleDeg */
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(0, 0, radius - 3, 0, Math.PI * 2);
+  ctx.clip();
+  ctx.rotate(rad);
+
+  ctx.strokeStyle = accentColor;
+  ctx.globalAlpha = 0.28;
+  ctx.lineWidth = 1;
+  for (let y = -radius; y <= radius; y += 5) {
+    ctx.beginPath();
+    ctx.moveTo(-radius, y);
+    ctx.lineTo(radius, y);
+    ctx.stroke();
+  }
+
+  /* Crisp primary polarization axis indicator */
+  ctx.globalAlpha = 0.95;
+  ctx.strokeStyle = accentColor;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(-(radius - 3), 0);
+  ctx.lineTo(radius - 3, 0);
+  ctx.stroke();
+
+  /* Small notch dot at positive axis tip */
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath();
+  ctx.arc(radius - 5, 0, 2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  /* Center brass/vitric spindle pin */
+  ctx.fillStyle = "#d8f1ff";
+  ctx.beginPath();
+  ctx.arc(0, 0, 2.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  /* Label beneath disc */
+  ctx.fillStyle = accentColor;
+  ctx.font = '600 10px ui-monospace, "Cascadia Mono", Consolas, monospace';
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  ctx.fillText(label, 0, radius + 7);
+
+  ctx.restore();
+}
+
+function renderStations() {
+  for (let i = 0; i < stations.length; i++) {
+    const s = stations[i];
+    const bridge = bridges[s.bridgeIndex];
+    const r = CONFIG.STATION_DISC_RADIUS;
+    const polX = s.x + CONFIG.STATION_POLARIZER_OFFSET_X;
+    const anaX = s.x + CONFIG.STATION_ANALYZER_OFFSET_X;
+    const discY = s.y - 16;
+
+    ctx.save();
+
+    /* Ground contact glow on glassy quarry floor */
+    const floorGlow = ctx.createRadialGradient(s.x, s.y + 30, 4, s.x, s.y + 30, 66);
+    floorGlow.addColorStop(0, "rgba(92, 225, 230, 0.22)");
+    floorGlow.addColorStop(0.55, "rgba(192, 132, 252, 0.08)");
+    floorGlow.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = floorGlow;
+    ctx.fillRect(s.x - 68, s.y + 10, 136, 40);
+
+    /* Optical light beam path: polarizer → bridge center → analyzer */
+    const targetX = bridge ? bridge.x + bridge.w * 0.5 : s.x;
+    const targetY = bridge ? bridge.y + bridge.h * 0.5 : discY - 120;
+    const pulse = 0.78 + 0.22 * Math.sin(state.ambientTime * 2.4 + i * 1.1);
+
+    /* Beam from polarizer to bridge */
+    const beamPol = ctx.createLinearGradient(polX, discY, targetX, targetY);
+    beamPol.addColorStop(0, `rgba(92, 225, 230, ${(0.42 * pulse).toFixed(3)})`);
+    beamPol.addColorStop(0.65, `rgba(120, 230, 245, ${(0.14 * pulse).toFixed(3)})`);
+    beamPol.addColorStop(1, "rgba(92, 225, 230, 0.05)");
+    ctx.strokeStyle = beamPol;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(polX, discY - r * 0.25);
+    ctx.lineTo(targetX, targetY);
+    ctx.stroke();
+
+    /* Core filament */
+    ctx.strokeStyle = `rgba(220, 250, 255, ${(0.34 * pulse).toFixed(3)})`;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    /* Beam from bridge to analyzer */
+    const beamAna = ctx.createLinearGradient(targetX, targetY, anaX, discY);
+    beamAna.addColorStop(0, "rgba(192, 132, 252, 0.05)");
+    beamAna.addColorStop(0.35, `rgba(192, 132, 252, ${(0.15 * pulse).toFixed(3)})`);
+    beamAna.addColorStop(1, `rgba(192, 132, 252, ${(0.40 * pulse).toFixed(3)})`);
+    ctx.strokeStyle = beamAna;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(targetX, targetY);
+    ctx.lineTo(anaX, discY - r * 0.25);
+    ctx.stroke();
+
+    ctx.strokeStyle = `rgba(244, 224, 255, ${(0.30 * pulse).toFixed(3)})`;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    /* Direct horizontal cross-filter beam linking polarizer & analyzer discs */
+    const crossGrad = ctx.createLinearGradient(polX, discY, anaX, discY);
+    crossGrad.addColorStop(0, `rgba(92, 225, 230, ${(0.55 * pulse).toFixed(3)})`);
+    crossGrad.addColorStop(0.5, `rgba(255, 255, 255, ${(0.42 * pulse).toFixed(3)})`);
+    crossGrad.addColorStop(1, `rgba(192, 132, 252, ${(0.55 * pulse).toFixed(3)})`);
+    ctx.strokeStyle = crossGrad;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(polX + r, discY);
+    ctx.lineTo(anaX - r, discY);
+    ctx.stroke();
+
+    /* Vitric-edge pedestal base */
+    const baseW = 108;
+    const baseH = 26;
+    const baseX = s.x - baseW / 2;
+    const baseY = s.y + 8;
+
+    const baseGrad = ctx.createLinearGradient(baseX, baseY, baseX, baseY + baseH);
+    baseGrad.addColorStop(0, "#242c3e");
+    baseGrad.addColorStop(0.45, CONFIG.COLORS.stationBody);
+    baseGrad.addColorStop(1, "#090c12");
+
+    ctx.beginPath();
+    ctx.moveTo(baseX + 8, baseY);
+    ctx.lineTo(baseX + baseW - 8, baseY);
+    ctx.lineTo(baseX + baseW, baseY + baseH);
+    ctx.lineTo(baseX, baseY + baseH);
+    ctx.closePath();
+    ctx.fillStyle = baseGrad;
+    ctx.fill();
+    ctx.strokeStyle = CONFIG.COLORS.stationEdge;
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    /* Bright top rail on pedestal */
+    ctx.strokeStyle = "rgba(210, 248, 255, 0.72)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(baseX + 10, baseY + 1);
+    ctx.lineTo(baseX + baseW - 10, baseY + 1);
+    ctx.stroke();
+
+    /* Support stems up to polarizer and analyzer discs */
+    ctx.fillStyle = "#2b354c";
+    ctx.fillRect(polX - 3, discY + r - 1, 6, baseY - (discY + r) + 3);
+    ctx.fillRect(anaX - 3, discY + r - 1, 6, baseY - (discY + r) + 3);
+
+    /* Center station emitter node */
+    ctx.fillStyle = bridge && bridge.scanned ? CONFIG.COLORS.accentSuccess : CONFIG.COLORS.accentCyan;
+    ctx.beginPath();
+    ctx.arc(s.x, baseY + 13, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    /* Polarizer & Analyzer rotating filter discs */
+    drawFilterDisc(
+      polX,
+      discY,
+      r,
+      s.polarizerAngle,
+      CONFIG.COLORS.polarizerTint,
+      CONFIG.COLORS.polarizerAccent,
+      `P ${Math.round(s.polarizerAngle)}°`
+    );
+    drawFilterDisc(
+      anaX,
+      discY,
+      r,
+      s.analyzerAngle,
+      CONFIG.COLORS.analyzerTint,
+      CONFIG.COLORS.analyzerAccent,
+      `A ${Math.round(s.analyzerAngle)}°`
+    );
+
+    ctx.restore();
+  }
+}
+
 function renderStateView() {
   const cx = CONFIG.WIDTH / 2;
   const cy = state.gameState === GAME_STATES.PLAYING ? 74 : CONFIG.HEIGHT * 0.24;
@@ -1065,6 +1318,7 @@ function render() {
   ctx.clearRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
   renderBackground();
   renderBridgesAndPillars();
+  renderStations();
   renderStateView();
   renderDebugOverlay();
 }
@@ -1092,6 +1346,7 @@ function init() {
   initBackgroundCaches();
   initEmbers();
   initBridges();
+  initStations();
   bindInput();
   state.lastTimestamp = 0;
   state.rafId = window.requestAnimationFrame(loop);
