@@ -22,6 +22,33 @@ const CONFIG = Object.freeze({
   PARALLAX_MARGIN: 64,
   EMBER_COUNT: 42,
   PILLAR_WIDTH: 44,
+  LEVELS: Object.freeze([
+    Object.freeze({
+      id: 1,
+      name: "LEVEL 1 • GUIDED CALIBRATION",
+      objective: "Scan all bridges",
+      timeLimit: 90,
+      hasCleavagePlanes: false,
+      spotlight: Object.freeze({
+        angularSpeed: 0.24,
+        halfAngleRad: 0.34,
+        sweepAmpRad: 0.62
+      }),
+      bridges: Object.freeze([
+        Object.freeze({ x: 168, y: 266, w: 244, h: 24, targetAngle: 32, tolerance: 20 }),
+        Object.freeze({ x: 548, y: 288, w: 244, h: 24, targetAngle: 122, tolerance: 20 })
+      ]),
+      stations: Object.freeze([
+        Object.freeze({ x: 290, y: 500, polarizerAngle: 0, analyzerAngle: 90, bridgeIndex: 0 }),
+        Object.freeze({ x: 670, y: 500, polarizerAngle: 18, analyzerAngle: 108, bridgeIndex: 1 })
+      ]),
+      guidedHints: Object.freeze([
+        "Select a station",
+        "Rotate the filters until the lines glow",
+        "Wait for the light to reach the bridge"
+      ])
+    })
+  ]),
   BRIDGES: Object.freeze([
     Object.freeze({ x: 112, y: 238, w: 224, h: 24, targetAngle: 28, tolerance: 12 }),
     Object.freeze({ x: 368, y: 312, w: 224, h: 24, targetAngle: 74, tolerance: 12 }),
@@ -167,6 +194,10 @@ const state = {
     angle: CONFIG.SPOTLIGHT.sweepCenterRad
   },
   level: 1,
+  levelIndex: 0,
+  levelTimeRemaining: 90,
+  hasSelectedStation: false,
+  hasAdjustedFilter: false,
   stability: 1,
   hudNeedle: 0,
   embers: [],
@@ -252,8 +283,29 @@ function getTierColor(tier) {
   return "#64748b";
 }
 
-function initStations() {
-  stations = CONFIG.STATIONS.map((def) => ({
+function getCurrentLevel() {
+  return CONFIG.LEVELS[state.levelIndex] || CONFIG.LEVELS[0];
+}
+
+function getSpotlightConfig() {
+  const lvl = getCurrentLevel();
+  const ov = lvl && lvl.spotlight ? lvl.spotlight : null;
+  if (!ov) return CONFIG.SPOTLIGHT;
+  return {
+    pivotX: CONFIG.SPOTLIGHT.pivotX,
+    pivotY: CONFIG.SPOTLIGHT.pivotY,
+    sweepCenterRad: CONFIG.SPOTLIGHT.sweepCenterRad,
+    sweepAmpRad: ov.sweepAmpRad !== undefined ? ov.sweepAmpRad : CONFIG.SPOTLIGHT.sweepAmpRad,
+    angularSpeed: ov.angularSpeed !== undefined ? ov.angularSpeed : CONFIG.SPOTLIGHT.angularSpeed,
+    halfAngleRad: ov.halfAngleRad !== undefined ? ov.halfAngleRad : CONFIG.SPOTLIGHT.halfAngleRad,
+    length: CONFIG.SPOTLIGHT.length,
+    darknessAlpha: CONFIG.SPOTLIGHT.darknessAlpha
+  };
+}
+
+function initStations(stationDefs) {
+  const defs = stationDefs || getCurrentLevel().stations || CONFIG.STATIONS;
+  stations = defs.map((def) => ({
     x: def.x,
     y: def.y,
     polarizerAngle: wrapAngle(def.polarizerAngle),
@@ -335,8 +387,9 @@ function generateStressPattern(bridge, seed) {
   return { foci, bands, lines };
 }
 
-function initBridges() {
-  bridges = CONFIG.BRIDGES.map((def, idx) => {
+function initBridges(bridgeDefs, levelSeedOffset = 0) {
+  const defs = bridgeDefs || getCurrentLevel().bridges || CONFIG.BRIDGES;
+  bridges = defs.map((def, idx) => {
     const bridge = {
       x: def.x,
       y: def.y,
@@ -352,9 +405,43 @@ function initBridges() {
       scanFlash: 0,
       stressPattern: null
     };
-    bridge.stressPattern = generateStressPattern(bridge, 128800 + idx * 97);
+    bridge.stressPattern = generateStressPattern(bridge, 128800 + levelSeedOffset + idx * 97);
     return bridge;
   });
+}
+
+function loadLevel(index) {
+  const clampedIndex = Math.max(0, Math.min(CONFIG.LEVELS.length - 1, index));
+  const lvl = CONFIG.LEVELS[clampedIndex];
+  state.levelIndex = clampedIndex;
+  state.level = lvl.id;
+  state.time = 0;
+  state.levelTimeRemaining = lvl.timeLimit;
+  state.stability = 1;
+  state.hudNeedle = 0;
+  state.hasSelectedStation = false;
+  state.hasAdjustedFilter = false;
+
+  input.drag.active = false;
+  input.drag.stationIndex = -1;
+  input.drag.disc = null;
+
+  initBridges(lvl.bridges, clampedIndex * 503);
+  initStations(lvl.stations);
+
+  state.activeStationIndex = 0;
+  if (stations[0]) {
+    state.probe.x = stations[0].x;
+    state.probe.y = stations[0].y + CONFIG.PROBE_OFFSET_Y;
+  }
+
+  const sp = getSpotlightConfig();
+  state.spotlight.phase = -0.35;
+  state.spotlight.angle = sp.sweepCenterRad + Math.sin(state.spotlight.phase) * sp.sweepAmpRad;
+}
+
+function resetLevel() {
+  loadLevel(state.levelIndex);
 }
 
 function setGameState(nextState) {
@@ -750,6 +837,7 @@ function handleKeyDown(event) {
   if (event.repeat) return;
 
   if (event.code === "Enter" && state.gameState === GAME_STATES.MENU) {
+    resetLevel();
     setGameState(GAME_STATES.PLAYING);
   } else if (event.code === "Escape" || event.code === "KeyP") {
     if (state.gameState === GAME_STATES.PLAYING) {
@@ -763,6 +851,7 @@ function handleKeyDown(event) {
       state.gameState === GAME_STATES.LOSE ||
       state.gameState === GAME_STATES.PAUSED
     ) {
+      resetLevel();
       setGameState(GAME_STATES.PLAYING);
     }
   } else if (
@@ -782,6 +871,9 @@ function selectStation(index) {
   if (stations.length === 0) return;
   const clamped = Math.max(0, Math.min(stations.length - 1, index));
   state.activeStationIndex = clamped;
+  if (state.gameState === GAME_STATES.PLAYING) {
+    state.hasSelectedStation = true;
+  }
 }
 
 function getDiscCenter(station, discType) {
@@ -857,6 +949,7 @@ function bindInput() {
           s.analyzerAngle = wrapAngle(s.analyzerAngle + delta);
           s.analyzerVel = Math.max(-CONFIG.FILTER_MAX_SPEED, Math.min(CONFIG.FILTER_MAX_SPEED, delta * 22));
         }
+        state.hasAdjustedFilter = true;
       }
     }
   });
@@ -905,6 +998,7 @@ function bindInput() {
         -CONFIG.FILTER_MAX_SPEED * 1.4,
         Math.min(CONFIG.FILTER_MAX_SPEED * 1.4, active.analyzerVel + dir * CONFIG.WHEEL_IMPULSE)
       );
+      state.hasAdjustedFilter = true;
     },
     { passive: false }
   );
@@ -952,7 +1046,7 @@ function updateProbe(dt) {
 }
 
 function isPointInSpotlight(x, y, marginRad = 0) {
-  const cfg = CONFIG.SPOTLIGHT;
+  const cfg = getSpotlightConfig();
   const dx = x - cfg.pivotX;
   const dy = y - cfg.pivotY;
   const distSq = dx * dx + dy * dy;
@@ -983,7 +1077,7 @@ function getBridgeLitRatio(bridge) {
 }
 
 function clipToSpotlightCone(targetCtx, extraHalfAngleRad = 0) {
-  const cfg = CONFIG.SPOTLIGHT;
+  const cfg = getSpotlightConfig();
   const px = cfg.pivotX;
   const py = cfg.pivotY;
   const angle = state.spotlight.angle;
@@ -1016,6 +1110,10 @@ function updateStations(dt) {
       if (input.keys.has("KeyE")) polInput += 1;
       if (input.keys.has("KeyZ")) anaInput -= 1;
       if (input.keys.has("KeyC")) anaInput += 1;
+    }
+
+    if (isActive && (polInput !== 0 || anaInput !== 0)) {
+      state.hasAdjustedFilter = true;
     }
 
     if (!draggingPol) {
@@ -1080,7 +1178,7 @@ function updateStations(dt) {
 }
 
 function updateSpotlight(dt) {
-  const cfg = CONFIG.SPOTLIGHT;
+  const cfg = getSpotlightConfig();
   if (state.gameState === GAME_STATES.PLAYING) {
     state.spotlight.phase += cfg.angularSpeed * dt;
   } else if (state.gameState === GAME_STATES.MENU) {
@@ -1104,6 +1202,7 @@ function update(dt) {
 
   if (state.gameState === GAME_STATES.PLAYING) {
     state.time += dt;
+    state.levelTimeRemaining = Math.max(0, state.levelTimeRemaining - dt);
     const active = stations[state.activeStationIndex];
     const targetNeedle = active ? active.alignment : 0;
     const needleEase = 1 - Math.exp(-CONFIG.HUD.gaugeNeedleSmooth * dt);
@@ -2178,22 +2277,30 @@ function renderHud() {
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
 
+  const lvl = getCurrentLevel();
+
   /* Level name */
   ctx.font = CONFIG.FONTS.hudTitle;
   ctx.fillStyle = CONFIG.COLORS.accentCyan;
-  ctx.fillText(hud.levelName, lx + pad, ly + 10);
+  ctx.fillText(lvl.name, lx + pad, ly + 10);
 
-  /* Timer (top-right inside left panel) */
+  /* Countdown timer (top-right inside left panel) */
+  const timeLow = state.levelTimeRemaining <= 10;
+  const timeWarn = state.levelTimeRemaining <= 20;
   ctx.font = CONFIG.FONTS.hudValue;
-  ctx.fillStyle = CONFIG.COLORS.textPrimary;
+  ctx.fillStyle = timeLow
+    ? CONFIG.COLORS.accentDanger
+    : timeWarn
+      ? CONFIG.COLORS.accentAmber
+      : CONFIG.COLORS.textPrimary;
   ctx.textAlign = "right";
-  ctx.fillText(formatTimer(state.time), lx + lw - pad, ly + 11);
+  ctx.fillText(formatTimer(state.levelTimeRemaining), lx + lw - pad, ly + 11);
 
   /* Objective */
   ctx.textAlign = "left";
   ctx.font = CONFIG.FONTS.hudLabel;
   ctx.fillStyle = CONFIG.COLORS.textMuted;
-  ctx.fillText(`OBJ: ${hud.objective}`, lx + pad, ly + 31);
+  ctx.fillText(`OBJ: ${lvl.objective}`, lx + pad, ly + 31);
 
   /* Bridges scanned x/y + mini status pips */
   const totalBridges = bridges.length;
@@ -2338,13 +2445,63 @@ function renderHud() {
   ctx.textBaseline = "middle";
   ctx.fillText(hud.hintText, CONFIG.WIDTH / 2, hintY + hintH / 2 + 0.5);
   ctx.restore();
+
+  renderGuidedHints();
+}
+
+function renderGuidedHints() {
+  const lvl = getCurrentLevel();
+  const hints = lvl && lvl.guidedHints;
+  if (!hints || hints.length === 0) return;
+
+  const totalBridges = bridges.length;
+  const scannedCount = bridges.reduce((acc, b) => acc + (b.scanned ? 1 : 0), 0);
+  if (scannedCount >= totalBridges && totalBridges > 0) return;
+
+  const active = stations[state.activeStationIndex];
+  const activeBridge = active ? bridges[active.bridgeIndex] : null;
+  const anyAligned = stations.some((s) => s.alignmentTier === "close" || s.alignmentTier === "perfect");
+
+  let stepIdx = 0;
+  if (!state.hasSelectedStation && !anyAligned && scannedCount === 0) {
+    stepIdx = 0; // "Select a station"
+  } else if (!activeBridge || activeBridge.scanned || !anyAligned) {
+    stepIdx = 1; // "Rotate the filters until the lines glow"
+  } else {
+    stepIdx = 2; // "Wait for the light to reach the bridge"
+  }
+
+  const hintText = hints[Math.min(stepIdx, hints.length - 1)];
+  const badge = `STEP ${stepIdx + 1}/${hints.length}`;
+  const fullText = `${badge}  •  ${hintText}`;
+  const pulse = 0.78 + 0.22 * Math.sin(state.ambientTime * 3.6);
+
+  ctx.save();
+  ctx.font = CONFIG.FONTS.hudValue;
+  const tw = ctx.measureText(fullText).width;
+  const pw = tw + 30;
+  const ph = 28;
+  const px = (CONFIG.WIDTH - pw) / 2;
+  const py = 136;
+
+  ctx.fillStyle = "rgba(6, 12, 22, 0.86)";
+  ctx.strokeStyle = `rgba(92, 225, 230, ${(0.45 + pulse * 0.35).toFixed(3)})`;
+  ctx.lineWidth = 1.2;
+  ctx.fillRect(px, py, pw, ph);
+  ctx.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
+
+  ctx.fillStyle = CONFIG.COLORS.accentCyan;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(fullText, CONFIG.WIDTH / 2, py + ph / 2 + 0.5);
+  ctx.restore();
 }
 
 function renderSpotlightAndMask() {
   const maskCanvas = bgCache.lightMask;
   if (!maskCanvas) return;
 
-  const cfg = CONFIG.SPOTLIGHT;
+  const cfg = getSpotlightConfig();
   const px = cfg.pivotX;
   const py = cfg.pivotY;
   const angle = state.spotlight.angle;
@@ -2515,13 +2672,7 @@ function loop(timestamp) {
 function init() {
   initBackgroundCaches();
   initEmbers();
-  initBridges();
-  initStations();
-  if (stations[0]) {
-    state.activeStationIndex = 0;
-    state.probe.x = stations[0].x;
-    state.probe.y = stations[0].y + CONFIG.PROBE_OFFSET_Y;
-  }
+  loadLevel(0);
   bindInput();
   state.lastTimestamp = 0;
   state.rafId = window.requestAnimationFrame(loop);
