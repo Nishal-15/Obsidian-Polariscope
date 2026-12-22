@@ -35,6 +35,11 @@ const CONFIG = Object.freeze({
   STATION_DISC_RADIUS: 22,
   STATION_ANALYZER_OFFSET_X: 34,
   STATION_POLARIZER_OFFSET_X: -34,
+  FILTER_ROTATE_ACCEL: 540,
+  FILTER_MAX_SPEED: 150,
+  FILTER_DAMPING: 9.5,
+  WHEEL_IMPULSE: 88,
+  DISC_HIT_PADDING: 8,
   PROBE_SLIDE_SPEED: 11,
   PROBE_OFFSET_Y: -78,
   STATION_HIT_RADIUS_X: 64,
@@ -130,12 +135,25 @@ let bridges = [];
 /* Vitric-edge polariscope stations near each bridge */
 let stations = [];
 
+function wrapAngle(deg) {
+  return ((deg % 360) + 360) % 360;
+}
+
+function shortestAngleDelta(fromDeg, toDeg) {
+  let diff = (toDeg - fromDeg) % 360;
+  if (diff > 180) diff -= 360;
+  if (diff < -180) diff += 360;
+  return diff;
+}
+
 function initStations() {
   stations = CONFIG.STATIONS.map((def) => ({
     x: def.x,
     y: def.y,
-    polarizerAngle: def.polarizerAngle,
-    analyzerAngle: def.analyzerAngle,
+    polarizerAngle: wrapAngle(def.polarizerAngle),
+    analyzerAngle: wrapAngle(def.analyzerAngle),
+    polarizerVel: 0,
+    analyzerVel: 0,
     bridgeIndex: def.bridgeIndex
   }));
 }
@@ -585,6 +603,12 @@ const input = {
     y: CONFIG.HEIGHT / 2,
     down: false,
     inside: false
+  },
+  drag: {
+    active: false,
+    stationIndex: -1,
+    disc: null, // "polarizer" | "analyzer"
+    lastPointerAngle: 0
   }
 };
 
@@ -644,6 +668,33 @@ function selectStation(index) {
   state.activeStationIndex = clamped;
 }
 
+function getDiscCenter(station, discType) {
+  const offsetX =
+    discType === "polarizer"
+      ? CONFIG.STATION_POLARIZER_OFFSET_X
+      : CONFIG.STATION_ANALYZER_OFFSET_X;
+  return {
+    x: station.x + offsetX,
+    y: station.y - 16
+  };
+}
+
+function findFilterDiscAtPoint(x, y) {
+  const hitR = CONFIG.STATION_DISC_RADIUS + CONFIG.DISC_HIT_PADDING;
+  for (let i = 0; i < stations.length; i++) {
+    const s = stations[i];
+    for (const disc of ["polarizer", "analyzer"]) {
+      const c = getDiscCenter(s, disc);
+      const dx = x - c.x;
+      const dy = y - c.y;
+      if (dx * dx + dy * dy <= hitR * hitR) {
+        return { stationIndex: i, disc, cx: c.x, cy: c.y };
+      }
+    }
+  }
+  return null;
+}
+
 function findStationAtPoint(x, y) {
   for (let i = 0; i < stations.length; i++) {
     const s = stations[i];
@@ -666,11 +717,32 @@ function bindInput() {
   window.addEventListener("blur", () => {
     input.keys.clear();
     input.mouse.down = false;
+    input.drag.active = false;
+    input.drag.stationIndex = -1;
+    input.drag.disc = null;
   });
 
   canvas.addEventListener("pointermove", (event) => {
     input.mouse.inside = true;
     updateMousePosition(event);
+
+    if (input.drag.active && state.gameState === GAME_STATES.PLAYING) {
+      const s = stations[input.drag.stationIndex];
+      if (s) {
+        const c = getDiscCenter(s, input.drag.disc);
+        const pointerAngle = (Math.atan2(input.mouse.y - c.y, input.mouse.x - c.x) * 180) / Math.PI;
+        const delta = shortestAngleDelta(input.drag.lastPointerAngle, pointerAngle);
+        input.drag.lastPointerAngle = pointerAngle;
+
+        if (input.drag.disc === "polarizer") {
+          s.polarizerAngle = wrapAngle(s.polarizerAngle + delta);
+          s.polarizerVel = Math.max(-CONFIG.FILTER_MAX_SPEED, Math.min(CONFIG.FILTER_MAX_SPEED, delta * 22));
+        } else {
+          s.analyzerAngle = wrapAngle(s.analyzerAngle + delta);
+          s.analyzerVel = Math.max(-CONFIG.FILTER_MAX_SPEED, Math.min(CONFIG.FILTER_MAX_SPEED, delta * 22));
+        }
+      }
+    }
   });
 
   canvas.addEventListener("pointerdown", (event) => {
@@ -679,6 +751,17 @@ function bindInput() {
     updateMousePosition(event);
 
     if (state.gameState === GAME_STATES.PLAYING) {
+      const discHit = findFilterDiscAtPoint(input.mouse.x, input.mouse.y);
+      if (discHit) {
+        selectStation(discHit.stationIndex);
+        input.drag.active = true;
+        input.drag.stationIndex = discHit.stationIndex;
+        input.drag.disc = discHit.disc;
+        input.drag.lastPointerAngle =
+          (Math.atan2(input.mouse.y - discHit.cy, input.mouse.x - discHit.cx) * 180) / Math.PI;
+        return;
+      }
+
       const hitIndex = findStationAtPoint(input.mouse.x, input.mouse.y);
       if (hitIndex !== -1) {
         selectStation(hitIndex);
@@ -688,7 +771,27 @@ function bindInput() {
 
   window.addEventListener("pointerup", () => {
     input.mouse.down = false;
+    input.drag.active = false;
+    input.drag.stationIndex = -1;
+    input.drag.disc = null;
   });
+
+  canvas.addEventListener(
+    "wheel",
+    (event) => {
+      if (state.gameState !== GAME_STATES.PLAYING) return;
+      const active = stations[state.activeStationIndex];
+      if (!active) return;
+
+      event.preventDefault();
+      const dir = Math.sign(event.deltaY);
+      active.analyzerVel = Math.max(
+        -CONFIG.FILTER_MAX_SPEED * 1.4,
+        Math.min(CONFIG.FILTER_MAX_SPEED * 1.4, active.analyzerVel + dir * CONFIG.WHEEL_IMPULSE)
+      );
+    },
+    { passive: false }
+  );
 
   canvas.addEventListener("pointerleave", () => {
     input.mouse.inside = false;
@@ -732,6 +835,49 @@ function updateProbe(dt) {
   state.probe.y += (targetY - state.probe.y) * smoothing;
 }
 
+function updateStations(dt) {
+  const isPlaying = state.gameState === GAME_STATES.PLAYING;
+  const damp = Math.exp(-CONFIG.FILTER_DAMPING * dt);
+
+  for (let i = 0; i < stations.length; i++) {
+    const s = stations[i];
+    const isActive = isPlaying && i === state.activeStationIndex;
+    const draggingPol = input.drag.active && input.drag.stationIndex === i && input.drag.disc === "polarizer";
+    const draggingAna = input.drag.active && input.drag.stationIndex === i && input.drag.disc === "analyzer";
+
+    let polInput = 0;
+    let anaInput = 0;
+    if (isActive) {
+      if (input.keys.has("KeyQ")) polInput -= 1;
+      if (input.keys.has("KeyE")) polInput += 1;
+      if (input.keys.has("KeyZ")) anaInput -= 1;
+      if (input.keys.has("KeyC")) anaInput += 1;
+    }
+
+    if (!draggingPol) {
+      if (polInput !== 0) {
+        s.polarizerVel += polInput * CONFIG.FILTER_ROTATE_ACCEL * dt;
+        s.polarizerVel = Math.max(-CONFIG.FILTER_MAX_SPEED, Math.min(CONFIG.FILTER_MAX_SPEED, s.polarizerVel));
+      } else {
+        s.polarizerVel *= damp;
+        if (Math.abs(s.polarizerVel) < 0.25) s.polarizerVel = 0;
+      }
+      s.polarizerAngle = wrapAngle(s.polarizerAngle + s.polarizerVel * dt);
+    }
+
+    if (!draggingAna) {
+      if (anaInput !== 0) {
+        s.analyzerVel += anaInput * CONFIG.FILTER_ROTATE_ACCEL * dt;
+        s.analyzerVel = Math.max(-CONFIG.FILTER_MAX_SPEED, Math.min(CONFIG.FILTER_MAX_SPEED, s.analyzerVel));
+      } else {
+        s.analyzerVel *= damp;
+        if (Math.abs(s.analyzerVel) < 0.25) s.analyzerVel = 0;
+      }
+      s.analyzerAngle = wrapAngle(s.analyzerAngle + s.analyzerVel * dt);
+    }
+  }
+}
+
 function update(dt) {
   state.frameCount += 1;
   state.ambientTime += dt;
@@ -739,6 +885,7 @@ function update(dt) {
   updateDebugMetrics(dt);
   updateParallax(dt);
   updateEmbers(dt);
+  updateStations(dt);
   updateProbe(dt);
 
   if (state.gameState === GAME_STATES.PLAYING) {
@@ -1068,7 +1215,7 @@ function renderBridgesAndPillars() {
 /* ==========================================================================
    POLARISCOPE STATIONS
    ========================================================================== */
-function drawFilterDisc(cx, cy, radius, angleDeg, tint, accentColor, label) {
+function drawFilterDisc(cx, cy, radius, angleDeg, tint, accentColor, label, isHighlighted) {
   const rad = (angleDeg * Math.PI) / 180;
 
   ctx.save();
@@ -1079,9 +1226,14 @@ function drawFilterDisc(cx, cy, radius, angleDeg, tint, accentColor, label) {
   ctx.arc(0, 0, radius + 3, 0, Math.PI * 2);
   ctx.fillStyle = "rgba(6, 9, 14, 0.85)";
   ctx.fill();
-  ctx.strokeStyle = CONFIG.COLORS.stationEdge;
-  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = isHighlighted ? accentColor : CONFIG.COLORS.stationEdge;
+  ctx.lineWidth = isHighlighted ? 2 : 1.5;
+  if (isHighlighted) {
+    ctx.shadowColor = accentColor;
+    ctx.shadowBlur = 10;
+  }
   ctx.stroke();
+  ctx.shadowBlur = 0;
 
   /* Translucent optical glass lens */
   const lensGrad = ctx.createRadialGradient(-radius * 0.3, -radius * 0.3, 2, 0, 0, radius);
@@ -1268,6 +1420,10 @@ function renderStations() {
     ctx.fill();
 
     /* Polarizer & Analyzer rotating filter discs */
+    const draggingPol = input.drag.active && input.drag.stationIndex === i && input.drag.disc === "polarizer";
+    const draggingAna = input.drag.active && input.drag.stationIndex === i && input.drag.disc === "analyzer";
+    const isActive = i === state.activeStationIndex;
+
     drawFilterDisc(
       polX,
       discY,
@@ -1275,7 +1431,8 @@ function renderStations() {
       s.polarizerAngle,
       CONFIG.COLORS.polarizerTint,
       CONFIG.COLORS.polarizerAccent,
-      `P ${Math.round(s.polarizerAngle)}°`
+      `P ${Math.round(wrapAngle(s.polarizerAngle))}°`,
+      draggingPol || (isActive && Math.abs(s.polarizerVel) > 1)
     );
     drawFilterDisc(
       anaX,
@@ -1284,7 +1441,8 @@ function renderStations() {
       s.analyzerAngle,
       CONFIG.COLORS.analyzerTint,
       CONFIG.COLORS.analyzerAccent,
-      `A ${Math.round(s.analyzerAngle)}°`
+      `A ${Math.round(wrapAngle(s.analyzerAngle))}°`,
+      draggingAna || (isActive && Math.abs(s.analyzerVel) > 1)
     );
 
     /* Active station glowing ring & label */
