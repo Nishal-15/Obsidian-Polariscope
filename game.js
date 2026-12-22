@@ -44,6 +44,9 @@ const CONFIG = Object.freeze({
   ALIGNMENT_CLOSE_THRESHOLD: 0.4,
   ALIGNMENT_PERFECT_THRESHOLD: 0.82,
   REVEAL_LERP_SPEED: 7.5,
+  BRIDGE_CONE_SAMPLES: 7,
+  BRIDGE_SCAN_RATE: 0.55,
+  BRIDGE_MIN_LIT_RATIO: 0.35,
   PROBE_SLIDE_SPEED: 11,
   PROBE_OFFSET_Y: -78,
   STATION_HIT_RADIUS_X: 64,
@@ -306,6 +309,8 @@ function initBridges() {
       targetAngle: def.targetAngle,
       tolerance: def.tolerance,
       revealAmount: 0,
+      litRatio: 0,
+      inLight: false,
       scanProgress: 0,
       scanned: false,
       stressPattern: null
@@ -909,6 +914,53 @@ function updateProbe(dt) {
   state.probe.y += (targetY - state.probe.y) * smoothing;
 }
 
+function isPointInSpotlight(x, y, marginRad = 0) {
+  const cfg = CONFIG.SPOTLIGHT;
+  const dx = x - cfg.pivotX;
+  const dy = y - cfg.pivotY;
+  const distSq = dx * dx + dy * dy;
+  if (distSq > cfg.length * cfg.length) return false;
+
+  const pointAngle = Math.atan2(dy, dx);
+  const diff = Math.abs(shortestAngleDelta((state.spotlight.angle * 180) / Math.PI, (pointAngle * 180) / Math.PI));
+  const allowedDeg = ((cfg.halfAngleRad + marginRad) * 180) / Math.PI;
+  return diff <= allowedDeg;
+}
+
+function getBridgeLitRatio(bridge) {
+  const samples = CONFIG.BRIDGE_CONE_SAMPLES;
+  if (samples <= 1) {
+    return isPointInSpotlight(bridge.x + bridge.w * 0.5, bridge.y + bridge.h * 0.5) ? 1 : 0;
+  }
+
+  let lit = 0;
+  const cy = bridge.y + bridge.h * 0.5;
+  for (let i = 0; i < samples; i++) {
+    const t = i / (samples - 1);
+    const sx = bridge.x + bridge.w * (0.06 + t * 0.88);
+    if (isPointInSpotlight(sx, cy)) {
+      lit += 1;
+    }
+  }
+  return lit / samples;
+}
+
+function clipToSpotlightCone(targetCtx, extraHalfAngleRad = 0) {
+  const cfg = CONFIG.SPOTLIGHT;
+  const px = cfg.pivotX;
+  const py = cfg.pivotY;
+  const angle = state.spotlight.angle;
+  const half = cfg.halfAngleRad + extraHalfAngleRad;
+  const len = cfg.length;
+
+  targetCtx.beginPath();
+  targetCtx.moveTo(px, py);
+  targetCtx.lineTo(px + Math.cos(angle - half) * len, py + Math.sin(angle - half) * len);
+  targetCtx.lineTo(px + Math.cos(angle + half) * len, py + Math.sin(angle + half) * len);
+  targetCtx.closePath();
+  targetCtx.clip();
+}
+
 function updateStations(dt) {
   const isPlaying = state.gameState === GAME_STATES.PLAYING;
   const damp = Math.exp(-CONFIG.FILTER_DAMPING * dt);
@@ -962,8 +1014,23 @@ function updateStations(dt) {
     s.alignmentTier = result.alignmentTier;
 
     if (bridge) {
-      bridge.revealAmount += (s.alignment - bridge.revealAmount) * revealSmoothing;
+      bridge.litRatio = getBridgeLitRatio(bridge);
+      bridge.inLight = bridge.litRatio >= CONFIG.BRIDGE_MIN_LIT_RATIO;
+
+      /* Effective reveal still responds to alignment, but only shows inside the cone */
+      const targetReveal = s.alignment;
+      bridge.revealAmount += (targetReveal - bridge.revealAmount) * revealSmoothing;
       bridge.revealAmount = Math.max(0, Math.min(1, bridge.revealAmount));
+
+      /* Bridge only counts as scanning while lit by the spotlight cone AND aligned */
+      if (isPlaying && !bridge.scanned) {
+        if (bridge.inLight && s.alignmentTier === "perfect") {
+          bridge.scanProgress = Math.min(1, bridge.scanProgress + CONFIG.BRIDGE_SCAN_RATE * dt);
+          if (bridge.scanProgress >= 1) {
+            bridge.scanned = true;
+          }
+        }
+      }
     }
   }
 }
@@ -1153,6 +1220,8 @@ function renderBridgeStressPattern(bridge) {
   const { bands, lines } = bridge.stressPattern;
 
   ctx.save();
+  /* Stress lines only reveal where the rotating spotlight cone illuminates the glass */
+  clipToSpotlightCone(ctx, 0.03);
   ctx.beginPath();
   ctx.rect(bridge.x + 1, bridge.y + 1, bridge.w - 2, bridge.h - 2);
   ctx.clip();
@@ -1320,8 +1389,78 @@ function renderBridgesAndPillars() {
     ctx.fillRect(b.x - 1, b.y - 1, 5, 2);
     ctx.fillRect(b.x + b.w - 4, b.y - 1, 5, 2);
 
+    /* Subtle dimming over bridge outside the spotlight cone */
+    if (!b.inLight) {
+      ctx.fillStyle = "rgba(4, 7, 14, 0.34)";
+      ctx.fillRect(b.x, b.y, b.w, b.h);
+    }
+
     ctx.restore();
   });
+}
+
+function renderBridgeStatusLabels() {
+  if (state.gameState !== GAME_STATES.PLAYING) return;
+
+  for (let i = 0; i < stations.length; i++) {
+    const s = stations[i];
+    const b = bridges[s.bridgeIndex];
+    if (!b) continue;
+
+    const cx = b.x + b.w * 0.5;
+    const labelY = b.y - 14;
+
+    /* Small scan progress bar above bridge while scanning or scanned */
+    if (b.scanProgress > 0 && !b.scanned) {
+      const barW = 88;
+      const barH = 5;
+      const bx = cx - barW / 2;
+      const by = b.y - 9;
+      ctx.save();
+      ctx.fillStyle = "rgba(6, 10, 18, 0.85)";
+      ctx.fillRect(bx, by, barW, barH);
+      ctx.fillStyle = CONFIG.COLORS.accentSuccess;
+      ctx.fillRect(bx, by, barW * b.scanProgress, barH);
+      ctx.strokeStyle = "rgba(210, 248, 255, 0.4)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx + 0.5, by + 0.5, barW - 1, barH - 1);
+      ctx.restore();
+    } else if (b.scanned) {
+      ctx.save();
+      ctx.font = '600 10px ui-monospace, "Cascadia Mono", Consolas, monospace';
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      ctx.fillStyle = CONFIG.COLORS.accentSuccess;
+      ctx.fillText("SCANNED", cx, b.y - 6);
+      ctx.restore();
+    }
+
+    /* "OUT OF LIGHT" indicator when aligned (close or perfect) but outside the spotlight cone */
+    if (!b.inLight && !b.scanned && (s.alignmentTier === "close" || s.alignmentTier === "perfect")) {
+      const text = "OUT OF LIGHT";
+      const pulse = 0.72 + 0.28 * Math.sin(state.ambientTime * 6);
+      ctx.save();
+      ctx.font = '600 10px ui-monospace, "Cascadia Mono", Consolas, monospace';
+      const tw = ctx.measureText(text).width;
+      const pw = tw + 14;
+      const ph = 18;
+      const px = cx - pw / 2;
+      const py = labelY - ph / 2 - 4;
+
+      ctx.globalAlpha = pulse;
+      ctx.fillStyle = "rgba(18, 12, 6, 0.9)";
+      ctx.strokeStyle = CONFIG.COLORS.accentAmber;
+      ctx.lineWidth = 1;
+      ctx.fillRect(px, py, pw, ph);
+      ctx.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
+
+      ctx.fillStyle = CONFIG.COLORS.accentAmber;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(text, cx, py + ph / 2 + 0.5);
+      ctx.restore();
+    }
+  }
 }
 
 /* ==========================================================================
@@ -1842,7 +1981,8 @@ function renderAlignmentHud() {
   ctx.font = '400 11px ui-monospace, "Cascadia Mono", Consolas, monospace';
   ctx.textAlign = "left";
   ctx.fillStyle = CONFIG.COLORS.textMuted;
-  ctx.fillText(`Crossed ext: ${extPct}%  •  Err: ${Math.round(active.angleError)}°`, px + 14, py + 31);
+  const lightTag = bridge.inLight ? "LIT" : "OUT OF LIGHT";
+  ctx.fillText(`Ext: ${extPct}%  •  Err: ${Math.round(active.angleError)}°  •  ${lightTag}`, px + 14, py + 31);
 
   /* Alignment meter bar */
   ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
@@ -2015,6 +2155,7 @@ function render() {
   renderStations();
   renderProbe();
   renderSpotlightAndMask();
+  renderBridgeStatusLabels();
   renderStateView();
   renderAlignmentHud();
   renderDebugOverlay();
