@@ -35,6 +35,10 @@ const CONFIG = Object.freeze({
   STATION_DISC_RADIUS: 22,
   STATION_ANALYZER_OFFSET_X: 34,
   STATION_POLARIZER_OFFSET_X: -34,
+  PROBE_SLIDE_SPEED: 11,
+  PROBE_OFFSET_Y: -78,
+  STATION_HIT_RADIUS_X: 64,
+  STATION_HIT_RADIUS_Y: 56,
   COLORS: Object.freeze({
     skyTop: "#05060a",
     skyMid: "#0d0f18",
@@ -98,6 +102,11 @@ const state = {
   rafId: null,
   parallaxTargetX: 0,
   parallaxX: 0,
+  activeStationIndex: 0,
+  probe: {
+    x: CONFIG.STATIONS[0].x,
+    y: CONFIG.STATIONS[0].y + CONFIG.PROBE_OFFSET_Y
+  },
   embers: [],
   debug: {
     showFps: false,
@@ -616,7 +625,35 @@ function handleKeyDown(event) {
     ) {
       setGameState(GAME_STATES.PLAYING);
     }
+  } else if (
+    (event.code === "ArrowLeft" || event.code === "KeyA") &&
+    state.gameState === GAME_STATES.PLAYING
+  ) {
+    selectStation(state.activeStationIndex - 1);
+  } else if (
+    (event.code === "ArrowRight" || event.code === "KeyD") &&
+    state.gameState === GAME_STATES.PLAYING
+  ) {
+    selectStation(state.activeStationIndex + 1);
   }
+}
+
+function selectStation(index) {
+  if (stations.length === 0) return;
+  const clamped = Math.max(0, Math.min(stations.length - 1, index));
+  state.activeStationIndex = clamped;
+}
+
+function findStationAtPoint(x, y) {
+  for (let i = 0; i < stations.length; i++) {
+    const s = stations[i];
+    const dx = Math.abs(x - s.x);
+    const dy = Math.abs(y - (s.y - 6));
+    if (dx <= CONFIG.STATION_HIT_RADIUS_X && dy <= CONFIG.STATION_HIT_RADIUS_Y) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 function bindInput() {
@@ -640,6 +677,13 @@ function bindInput() {
     input.mouse.inside = true;
     input.mouse.down = true;
     updateMousePosition(event);
+
+    if (state.gameState === GAME_STATES.PLAYING) {
+      const hitIndex = findStationAtPoint(input.mouse.x, input.mouse.y);
+      if (hitIndex !== -1) {
+        selectStation(hitIndex);
+      }
+    }
   });
 
   window.addEventListener("pointerup", () => {
@@ -676,6 +720,18 @@ function updateParallax(dt) {
   state.parallaxX += (state.parallaxTargetX - state.parallaxX) * smoothing;
 }
 
+function updateProbe(dt) {
+  const active = stations[state.activeStationIndex];
+  if (!active) return;
+
+  const targetX = active.x;
+  const targetY = active.y + CONFIG.PROBE_OFFSET_Y;
+  const smoothing = 1 - Math.exp(-CONFIG.PROBE_SLIDE_SPEED * dt);
+
+  state.probe.x += (targetX - state.probe.x) * smoothing;
+  state.probe.y += (targetY - state.probe.y) * smoothing;
+}
+
 function update(dt) {
   state.frameCount += 1;
   state.ambientTime += dt;
@@ -683,6 +739,7 @@ function update(dt) {
   updateDebugMetrics(dt);
   updateParallax(dt);
   updateEmbers(dt);
+  updateProbe(dt);
 
   if (state.gameState === GAME_STATES.PLAYING) {
     state.time += dt;
@@ -1230,8 +1287,138 @@ function renderStations() {
       `A ${Math.round(s.analyzerAngle)}°`
     );
 
+    /* Active station glowing ring & label */
+    if (i === state.activeStationIndex) {
+      const ringPulse = 0.55 + 0.45 * Math.sin(state.ambientTime * 4.2);
+
+      /* Elliptical glowing floor halo around active station */
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(s.x, s.y + 34, 66 + ringPulse * 5, 13 + ringPulse * 2, 0, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(92, 225, 230, ${(0.42 + ringPulse * 0.44).toFixed(3)})`;
+      ctx.lineWidth = 2;
+      ctx.shadowColor = CONFIG.COLORS.accentCyan;
+      ctx.shadowBlur = 14;
+      ctx.stroke();
+
+      /* Secondary inner halo ring */
+      ctx.beginPath();
+      ctx.ellipse(s.x, s.y + 34, 54, 9, 0, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(210, 248, 255, ${(0.28 + ringPulse * 0.25).toFixed(3)})`;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+
+      /* Station label pill beneath base */
+      const label = `ST-0${i + 1} ACTIVE`;
+      ctx.save();
+      ctx.font = '600 11px ui-monospace, "Cascadia Mono", Consolas, monospace';
+      const tw = ctx.measureText(label).width;
+      const pw = tw + 18;
+      const ph = 20;
+      const px = s.x - pw / 2;
+      const py = s.y + 52;
+
+      ctx.fillStyle = "rgba(8, 16, 26, 0.88)";
+      ctx.strokeStyle = CONFIG.COLORS.accentCyan;
+      ctx.lineWidth = 1;
+      ctx.fillRect(px, py, pw, ph);
+      ctx.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
+
+      ctx.fillStyle = CONFIG.COLORS.accentCyan;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, s.x, py + ph / 2 + 0.5);
+      ctx.restore();
+    }
+
     ctx.restore();
   }
+}
+
+function renderProbe() {
+  const active = stations[state.activeStationIndex];
+  const bob = Math.sin(state.ambientTime * 3.2) * 4;
+  const px = state.probe.x;
+  const py = state.probe.y + bob;
+
+  ctx.save();
+
+  /* Faint vertical guide tether down to active station center */
+  if (active) {
+    const tetherGrad = ctx.createLinearGradient(px, py + 12, active.x, active.y - 24);
+    tetherGrad.addColorStop(0, "rgba(92, 225, 230, 0.5)");
+    tetherGrad.addColorStop(1, "rgba(92, 225, 230, 0.06)");
+    ctx.strokeStyle = tetherGrad;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(px, py + 14);
+    ctx.lineTo(px, active.y - 26);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  /* Outer probe halo */
+  const halo = ctx.createRadialGradient(px, py, 2, px, py, 24);
+  halo.addColorStop(0, "rgba(92, 225, 230, 0.42)");
+  halo.addColorStop(0.55, "rgba(92, 225, 230, 0.12)");
+  halo.addColorStop(1, "rgba(92, 225, 230, 0)");
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(px, py, 24, 0, Math.PI * 2);
+  ctx.fill();
+
+  /* Hovering vitric diamond probe sprite */
+  ctx.translate(px, py);
+
+  /* Side chevron wings */
+  ctx.strokeStyle = "rgba(210, 248, 255, 0.72)";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(-18, -3);
+  ctx.lineTo(-12, 0);
+  ctx.lineTo(-18, 3);
+  ctx.moveTo(18, -3);
+  ctx.lineTo(12, 0);
+  ctx.lineTo(18, 3);
+  ctx.stroke();
+
+  /* Main faceted diamond body */
+  ctx.beginPath();
+  ctx.moveTo(0, -14);
+  ctx.lineTo(10, 0);
+  ctx.lineTo(0, 14);
+  ctx.lineTo(-10, 0);
+  ctx.closePath();
+
+  const bodyGrad = ctx.createLinearGradient(-10, -14, 10, 14);
+  bodyGrad.addColorStop(0, "#e2fbff");
+  bodyGrad.addColorStop(0.45, "#5ce1e6");
+  bodyGrad.addColorStop(1, "#1e6f8c");
+  ctx.fillStyle = bodyGrad;
+  ctx.fill();
+
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  /* Inner core glint */
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath();
+  ctx.arc(0, 0, 2.4, 0, Math.PI * 2);
+  ctx.fill();
+
+  /* Downward pointer chevron */
+  ctx.fillStyle = CONFIG.COLORS.accentCyan;
+  ctx.beginPath();
+  ctx.moveTo(-5, 19);
+  ctx.lineTo(5, 19);
+  ctx.lineTo(0, 26);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
 }
 
 function renderStateView() {
@@ -1319,6 +1506,7 @@ function render() {
   renderBackground();
   renderBridgesAndPillars();
   renderStations();
+  renderProbe();
   renderStateView();
   renderDebugOverlay();
 }
@@ -1347,6 +1535,11 @@ function init() {
   initEmbers();
   initBridges();
   initStations();
+  if (stations[0]) {
+    state.activeStationIndex = 0;
+    state.probe.x = stations[0].x;
+    state.probe.y = stations[0].y + CONFIG.PROBE_OFFSET_Y;
+  }
   bindInput();
   state.lastTimestamp = 0;
   state.rafId = window.requestAnimationFrame(loop);
