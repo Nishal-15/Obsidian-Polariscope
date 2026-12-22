@@ -258,6 +258,15 @@ const state = {
   },
   level: 1,
   levelIndex: 0,
+  selectedMenuLevel: 0,
+  unlockedLevel: 1,
+  showHowToPlay: false,
+  levelIntro: {
+    active: false,
+    timer: 0
+  },
+  uiButtons: [],
+  hoveredButtonId: null,
   levelTimeRemaining: 90,
   hasSelectedStation: false,
   hasAdjustedFilter: false,
@@ -675,7 +684,7 @@ function updateCleavagePlanes(dt) {
     state.repositionAlert.timer = Math.max(0, state.repositionAlert.timer - dt);
   }
 
-  if (!isPlaying) return;
+  if (!isPlaying || state.levelIntro.active) return;
 
   let probeHitThisFrame = false;
   const activeStation = stations[state.activeStationIndex];
@@ -886,8 +895,41 @@ function loadLevel(index) {
   state.spotlight.angle = sp.sweepCenterRad + Math.sin(state.spotlight.phase) * sp.sweepAmpRad;
 }
 
+function loadUnlockedLevel() {
+  try {
+    const saved = Number(window.localStorage.getItem("obsidian_polariscope_unlocked"));
+    if (saved >= 1) return Math.min(CONFIG.LEVELS.length, Math.floor(saved));
+  } catch (_) {
+    /* ignore storage errors */
+  }
+  return 1;
+}
+
+function saveUnlockedLevel(lvl) {
+  state.unlockedLevel = Math.max(state.unlockedLevel, Math.min(CONFIG.LEVELS.length, lvl));
+  try {
+    window.localStorage.setItem("obsidian_polariscope_unlocked", String(state.unlockedLevel));
+  } catch (_) {
+    /* ignore storage errors */
+  }
+}
+
+function startLevel(index, showIntro = true) {
+  const clamped = Math.max(0, Math.min(CONFIG.LEVELS.length - 1, index));
+  if (clamped + 1 > state.unlockedLevel) return false;
+  state.selectedMenuLevel = clamped;
+  state.showHowToPlay = false;
+  loadLevel(clamped);
+  state.levelIntro.active = Boolean(showIntro);
+  state.levelIntro.timer = 0;
+  setGameState(GAME_STATES.PLAYING);
+  return true;
+}
+
 function resetLevel() {
   loadLevel(state.levelIndex);
+  state.levelIntro.active = false;
+  state.levelIntro.timer = 0;
 }
 
 function setGameState(nextState) {
@@ -1282,10 +1324,29 @@ function handleKeyDown(event) {
 
   if (event.repeat) return;
 
-  if (event.code === "Enter" && state.gameState === GAME_STATES.MENU) {
-    resetLevel();
-    setGameState(GAME_STATES.PLAYING);
-  } else if (event.code === "Escape" || event.code === "KeyP") {
+  if (event.code === "Enter" || event.code === "Space") {
+    if (state.gameState === GAME_STATES.MENU && !state.showHowToPlay) {
+      startLevel(state.selectedMenuLevel, true);
+      return;
+    }
+    if (state.gameState === GAME_STATES.PLAYING && state.levelIntro.active) {
+      state.levelIntro.active = false;
+      return;
+    }
+  }
+
+  if (event.code === "Escape") {
+    if (state.gameState === GAME_STATES.MENU && state.showHowToPlay) {
+      state.showHowToPlay = false;
+      return;
+    }
+    if (state.gameState === GAME_STATES.PLAYING && state.levelIntro.active) {
+      state.levelIntro.active = false;
+      return;
+    }
+  }
+
+  if (event.code === "Escape" || event.code === "KeyP") {
     if (state.gameState === GAME_STATES.PLAYING) {
       setGameState(GAME_STATES.PAUSED);
     } else if (state.gameState === GAME_STATES.PAUSED) {
@@ -1302,20 +1363,20 @@ function handleKeyDown(event) {
     }
   } else if (
     (event.code === "ArrowLeft" || event.code === "KeyA") &&
-    state.gameState === GAME_STATES.PLAYING
+    state.gameState === GAME_STATES.PLAYING &&
+    !state.levelIntro.active
   ) {
     selectStation(state.activeStationIndex - 1);
   } else if (
     (event.code === "ArrowRight" || event.code === "KeyD") &&
-    state.gameState === GAME_STATES.PLAYING
+    state.gameState === GAME_STATES.PLAYING &&
+    !state.levelIntro.active
   ) {
     selectStation(state.activeStationIndex + 1);
   } else if (event.code === "Digit1" && CONFIG.LEVELS[0]) {
-    loadLevel(0);
-    if (state.gameState !== GAME_STATES.MENU) setGameState(GAME_STATES.PLAYING);
-  } else if (event.code === "Digit2" && CONFIG.LEVELS[1]) {
-    loadLevel(1);
-    if (state.gameState !== GAME_STATES.MENU) setGameState(GAME_STATES.PLAYING);
+    startLevel(0, state.gameState === GAME_STATES.MENU);
+  } else if (event.code === "Digit2" && CONFIG.LEVELS[1] && state.unlockedLevel >= 2) {
+    startLevel(1, state.gameState === GAME_STATES.MENU);
   }
 }
 
@@ -1375,6 +1436,22 @@ function findStationAtPoint(x, y) {
   return -1;
 }
 
+function findUiButtonAtPoint(x, y) {
+  for (let i = state.uiButtons.length - 1; i >= 0; i--) {
+    const btn = state.uiButtons[i];
+    if (x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h) {
+      return btn;
+    }
+  }
+  return null;
+}
+
+function updateHoveredUiButton() {
+  const hit = findUiButtonAtPoint(input.mouse.x, input.mouse.y);
+  state.hoveredButtonId = hit && !hit.disabled ? hit.id : null;
+  canvas.classList.toggle("ui-hover", Boolean(state.hoveredButtonId));
+}
+
 function bindInput() {
   window.addEventListener("keydown", handleKeyDown);
 
@@ -1393,8 +1470,9 @@ function bindInput() {
   canvas.addEventListener("pointermove", (event) => {
     input.mouse.inside = true;
     updateMousePosition(event);
+    updateHoveredUiButton();
 
-    if (input.drag.active && state.gameState === GAME_STATES.PLAYING) {
+    if (input.drag.active && state.gameState === GAME_STATES.PLAYING && !state.levelIntro.active) {
       const s = stations[input.drag.stationIndex];
       if (s && s.disabledTimer <= 0) {
         const c = getDiscCenter(s, input.drag.disc);
@@ -1419,7 +1497,14 @@ function bindInput() {
     input.mouse.down = true;
     updateMousePosition(event);
 
-    if (state.gameState === GAME_STATES.PLAYING) {
+    const uiHit = findUiButtonAtPoint(input.mouse.x, input.mouse.y);
+    if (uiHit && !uiHit.disabled && typeof uiHit.onClick === "function") {
+      uiHit.onClick();
+      updateHoveredUiButton();
+      return;
+    }
+
+    if (state.gameState === GAME_STATES.PLAYING && !state.levelIntro.active) {
       const discHit = findFilterDiscAtPoint(input.mouse.x, input.mouse.y);
       if (discHit) {
         selectStation(discHit.stationIndex);
@@ -1448,7 +1533,7 @@ function bindInput() {
   canvas.addEventListener(
     "wheel",
     (event) => {
-      if (state.gameState !== GAME_STATES.PLAYING) return;
+      if (state.gameState !== GAME_STATES.PLAYING || state.levelIntro.active) return;
       const active = stations[state.activeStationIndex];
       if (!active || active.disabledTimer > 0) return;
 
@@ -1553,7 +1638,7 @@ function clipToSpotlightCone(targetCtx, extraHalfAngleRad = 0) {
 }
 
 function updateStations(dt) {
-  const isPlaying = state.gameState === GAME_STATES.PLAYING;
+  const isPlaying = state.gameState === GAME_STATES.PLAYING && !state.levelIntro.active;
   const damp = Math.exp(-CONFIG.FILTER_DAMPING * dt);
   const revealSmoothing = 1 - Math.exp(-CONFIG.REVEAL_LERP_SPEED * dt);
 
@@ -1675,9 +1760,9 @@ function updateStations(dt) {
 
 function updateSpotlight(dt) {
   const cfg = getSpotlightConfig();
-  if (state.gameState === GAME_STATES.PLAYING) {
+  if (state.gameState === GAME_STATES.PLAYING && !state.levelIntro.active) {
     state.spotlight.phase += cfg.angularSpeed * dt;
-  } else if (state.gameState === GAME_STATES.MENU) {
+  } else if (state.gameState === GAME_STATES.MENU || state.levelIntro.active) {
     state.spotlight.phase += cfg.angularSpeed * 0.65 * dt;
   }
 
@@ -1698,8 +1783,21 @@ function update(dt) {
   updateCleavagePlanes(dt);
 
   if (state.gameState === GAME_STATES.PLAYING) {
-    state.time += dt;
-    state.levelTimeRemaining = Math.max(0, state.levelTimeRemaining - dt);
+    if (state.levelIntro.active) {
+      state.levelIntro.timer += dt;
+    } else {
+      state.time += dt;
+      state.levelTimeRemaining = Math.max(0, state.levelTimeRemaining - dt);
+
+      const totalBridges = bridges.length;
+      const scannedCount = bridges.reduce((acc, b) => acc + (b.scanned ? 1 : 0), 0);
+      if (totalBridges > 0 && scannedCount >= totalBridges) {
+        if (state.levelIndex + 1 < CONFIG.LEVELS.length) {
+          saveUnlockedLevel(state.levelIndex + 2);
+        }
+        setGameState(GAME_STATES.WIN);
+      }
+    }
     const active = stations[state.activeStationIndex];
     const targetNeedle = active ? active.alignment : 0;
     const needleEase = 1 - Math.exp(-CONFIG.HUD.gaugeNeedleSmooth * dt);
@@ -2079,7 +2177,7 @@ function findStationForBridge(bridgeIndex) {
 }
 
 function renderBridgeStatusLabels() {
-  if (state.gameState !== GAME_STATES.PLAYING) return;
+  if (state.gameState !== GAME_STATES.PLAYING || state.levelIntro.active) return;
 
   for (let i = 0; i < bridges.length; i++) {
     const b = bridges[i];
@@ -2623,55 +2721,338 @@ function renderProbe() {
   ctx.restore();
 }
 
+function drawUiButton(id, x, y, w, h, label, options = {}) {
+  const disabled = Boolean(options.disabled);
+  const hovered = !disabled && state.hoveredButtonId === id;
+  const accent = options.accent || CONFIG.COLORS.accentCyan;
+  const primary = Boolean(options.primary);
+
+  state.uiButtons.push({ id, x, y, w, h, disabled, onClick: options.onClick });
+
+  ctx.save();
+  if (disabled) {
+    ctx.fillStyle = "rgba(14, 18, 28, 0.72)";
+    ctx.strokeStyle = "rgba(100, 116, 139, 0.35)";
+  } else if (primary) {
+    ctx.fillStyle = hovered ? "rgba(92, 225, 230, 0.28)" : "rgba(16, 48, 60, 0.9)";
+    ctx.strokeStyle = accent;
+  } else {
+    ctx.fillStyle = hovered ? "rgba(32, 48, 68, 0.92)" : "rgba(10, 16, 28, 0.88)";
+    ctx.strokeStyle = hovered ? accent : "rgba(148, 178, 212, 0.42)";
+  }
+
+  ctx.lineWidth = hovered || primary ? 1.8 : 1.2;
+  if (hovered) {
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 12;
+  }
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+  ctx.shadowBlur = 0;
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = options.font || CONFIG.FONTS.hudValue;
+  ctx.fillStyle = disabled
+    ? "rgba(141, 152, 173, 0.55)"
+    : primary
+      ? "#e6fbff"
+      : hovered
+        ? accent
+        : CONFIG.COLORS.textPrimary;
+  ctx.fillText(label, x + w / 2, y + h / 2 - (options.sublabel ? 6 : 0));
+
+  if (options.sublabel) {
+    ctx.font = CONFIG.FONTS.hudLabel;
+    ctx.fillStyle = disabled ? "rgba(141, 152, 173, 0.45)" : CONFIG.COLORS.textMuted;
+    ctx.fillText(options.sublabel, x + w / 2, y + h / 2 + 10);
+  }
+  ctx.restore();
+}
+
+function renderTitleScreen() {
+  const cx = CONFIG.WIDTH / 2;
+
+  /* Subtle dark scrim so title card pops over the sweeping quarry spotlight */
+  ctx.save();
+  ctx.fillStyle = "rgba(4, 6, 12, 0.56)";
+  ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
+
+  /* Main title header */
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
+  ctx.shadowBlur = 18;
+  ctx.font = CONFIG.FONTS.title;
+  ctx.fillStyle = CONFIG.COLORS.accentCyan;
+  ctx.fillText("G1286: OBSIDIAN POLARISCOPE", cx, 134);
+
+  ctx.shadowBlur = 8;
+  ctx.font = CONFIG.FONTS.subtitle;
+  ctx.fillStyle = CONFIG.COLORS.textMuted;
+  ctx.fillText("Volcanic Glass Stress Calibration  •  Crossed-Filter Simulation", cx, 168);
+  ctx.restore();
+
+  if (state.showHowToPlay) {
+    /* How-To-Play Modal Panel */
+    const pw = 540;
+    const ph = 304;
+    const px = cx - pw / 2;
+    const py = 204;
+
+    ctx.save();
+    drawHudPanel(px, py, pw, ph, CONFIG.COLORS.accentCyan);
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+
+    ctx.font = CONFIG.FONTS.hudTitle;
+    ctx.fillStyle = CONFIG.COLORS.accentCyan;
+    ctx.fillText("HOW TO PLAY", px + 26, py + 22);
+
+    const lines = [
+      ["STATIONS", "Move between polariscope stations with ←/→, A/D, or click."],
+      ["FILTERS", "Rotate Polarizer (Q/E) and Analyzer (Z/C, wheel, or drag disc)."],
+      ["ALIGNMENT", "Cross filters near 90° and match the bridge's target angle."],
+      ["SPOTLIGHT", "Bridges only reveal & scan while illuminated by the rotating cone."],
+      ["LEVEL 2", "Watch for flickering cracks! Reposition before cleavage planes hit."]
+    ];
+
+    let ly = py + 58;
+    for (const [tag, text] of lines) {
+      ctx.font = CONFIG.FONTS.hudLabel;
+      ctx.fillStyle = CONFIG.COLORS.accentAmber;
+      ctx.fillText(tag, px + 26, ly);
+
+      ctx.font = CONFIG.FONTS.hudHint;
+      ctx.fillStyle = CONFIG.COLORS.textPrimary;
+      ctx.fillText(text, px + 114, ly);
+      ly += 34;
+    }
+    ctx.restore();
+
+    drawUiButton("htp-close", cx - 80, py + ph - 52, 160, 34, "CLOSE", {
+      primary: true,
+      onClick: () => {
+        state.showHowToPlay = false;
+      }
+    });
+    return;
+  }
+
+  /* Primary Start button */
+  drawUiButton("btn-start", cx - 120, 224, 240, 48, "START", {
+    primary: true,
+    font: CONFIG.FONTS.hudTitle,
+    onClick: () => startLevel(state.selectedMenuLevel, true)
+  });
+
+  /* Level Select cards (Level 2 unlocks after clearing Level 1) */
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = CONFIG.FONTS.hudLabel;
+  ctx.fillStyle = CONFIG.COLORS.textMuted;
+  ctx.fillText("LEVEL SELECT", cx, 304);
+  ctx.restore();
+
+  const cardW = 196;
+  const cardH = 62;
+  const gap = 22;
+  const startX = cx - cardW - gap / 2;
+  const cardY = 322;
+
+  CONFIG.LEVELS.forEach((lvl, idx) => {
+    const unlocked = idx + 1 <= state.unlockedLevel;
+    const isSelected = state.selectedMenuLevel === idx;
+    const sub = unlocked
+      ? `${lvl.bridges.length} bridges • ${lvl.timeLimit}s`
+      : "LOCKED • Clear Level 1";
+    drawUiButton(
+      `btn-lvl-${idx}`,
+      startX + idx * (cardW + gap),
+      cardY,
+      cardW,
+      cardH,
+      unlocked ? `LEVEL ${lvl.id}` : `🔒 LEVEL ${lvl.id}`,
+      {
+        disabled: !unlocked,
+        primary: unlocked && isSelected,
+        accent: isSelected ? CONFIG.COLORS.accentSuccess : CONFIG.COLORS.accentCyan,
+        sublabel: sub,
+        onClick: () => {
+          state.selectedMenuLevel = idx;
+          startLevel(idx, true);
+        }
+      }
+    );
+  });
+
+  /* How To Play button */
+  drawUiButton("btn-htp", cx - 105, 412, 210, 38, "HOW TO PLAY", {
+    onClick: () => {
+      state.showHowToPlay = true;
+    }
+  });
+}
+
+function renderLevelIntroCard() {
+  if (!state.levelIntro.active) return;
+
+  const lvl = getCurrentLevel();
+  const cx = CONFIG.WIDTH / 2;
+  const pw = 500;
+  const ph = 248;
+  const px = cx - pw / 2;
+  const py = (CONFIG.HEIGHT - ph) / 2 - 12;
+
+  ctx.save();
+  ctx.fillStyle = "rgba(4, 6, 12, 0.62)";
+  ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
+
+  drawHudPanel(px, py, pw, ph, CONFIG.COLORS.accentCyan);
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+
+  ctx.font = CONFIG.FONTS.hudTitle;
+  ctx.fillStyle = CONFIG.COLORS.accentCyan;
+  ctx.fillText(lvl.name, cx, py + 24);
+
+  ctx.font = CONFIG.FONTS.hudValue;
+  ctx.fillStyle = CONFIG.COLORS.textPrimary;
+  ctx.fillText(`OBJECTIVE: ${lvl.objective.toUpperCase()}`, cx, py + 54);
+
+  const tips =
+    lvl.id === 1
+      ? [
+          "• Select a station with ←/→, A/D, or click.",
+          "• Rotate polarizer (Q/E) & analyzer (Z/C / wheel / drag).",
+          "• Wait for the wide spotlight cone to illuminate the glass."
+        ]
+      : [
+          "• Station 2 serves TWO bridges — re-align for each span.",
+          "• Tighter tolerances & a faster, narrower spotlight cone.",
+          "• Watch for flickering crack warnings and reposition fast!"
+        ];
+
+  ctx.textAlign = "left";
+  ctx.font = CONFIG.FONTS.hudHint;
+  ctx.fillStyle = CONFIG.COLORS.textMuted;
+  tips.forEach((tip, i) => {
+    ctx.fillText(tip, px + 44, py + 94 + i * 24);
+  });
+
+  ctx.textAlign = "center";
+  ctx.font = CONFIG.FONTS.hudLabel;
+  ctx.fillStyle = CONFIG.COLORS.accentAmber;
+  ctx.fillText(
+    `${lvl.bridges.length} Bridges  •  ${lvl.stations.length} Stations  •  ${lvl.timeLimit}s Timer`,
+    cx,
+    py + 174
+  );
+  ctx.restore();
+
+  drawUiButton("btn-intro-begin", cx - 92, py + ph - 50, 184, 34, "BEGIN (ENTER)", {
+    primary: true,
+    onClick: () => {
+      state.levelIntro.active = false;
+    }
+  });
+}
+
 function renderStateView() {
-  /* Active gameplay uses the dedicated canvas HUD panels instead of the center banner */
-  if (state.gameState === GAME_STATES.PLAYING) return;
+  /* Active gameplay uses HUD panels (plus optional level-intro card) */
+  if (state.gameState === GAME_STATES.PLAYING) {
+    renderLevelIntroCard();
+    return;
+  }
+
+  if (state.gameState === GAME_STATES.MENU) {
+    renderTitleScreen();
+    return;
+  }
 
   const cx = CONFIG.WIDTH / 2;
-  const cy = CONFIG.HEIGHT * 0.24;
 
-  let title = "G1286: OBSIDIAN POLARISCOPE";
-  let subtitle = "";
-  let accent = CONFIG.COLORS.textPrimary;
+  ctx.save();
+  ctx.fillStyle = "rgba(4, 6, 12, 0.58)";
+  ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
+  ctx.restore();
 
-  switch (state.gameState) {
-    case GAME_STATES.MENU:
-      title = "G1286: OBSIDIAN POLARISCOPE";
-      subtitle = "Press ENTER to start  •  F3 for FPS debug";
-      accent = CONFIG.COLORS.accentCyan;
-      break;
-    case GAME_STATES.PAUSED:
-      title = "PAUSED";
-      subtitle = "Press P / ESC to resume  •  R to restart";
-      accent = CONFIG.COLORS.accentAmber;
-      break;
-    case GAME_STATES.WIN:
-      title = "QUARRY STABILIZED — WIN";
-      subtitle = "Press R to restart";
-      accent = CONFIG.COLORS.accentSuccess;
-      break;
-    case GAME_STATES.LOSE:
-      title = "FRACTURE CASCADE — LOSE";
-      subtitle = "Press R to restart";
-      accent = CONFIG.COLORS.accentDanger;
-      break;
+  if (state.gameState === GAME_STATES.PAUSED) {
+    const pw = 340;
+    const ph = 228;
+    const px = cx - pw / 2;
+    const py = (CONFIG.HEIGHT - ph) / 2;
+
+    ctx.save();
+    drawHudPanel(px, py, pw, ph, CONFIG.COLORS.accentAmber);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = CONFIG.FONTS.title;
+    ctx.fillStyle = CONFIG.COLORS.accentAmber;
+    ctx.fillText("PAUSED", cx, py + 44);
+    ctx.restore();
+
+    drawUiButton("btn-resume", cx - 105, py + 84, 210, 36, "RESUME (P / ESC)", {
+      primary: true,
+      accent: CONFIG.COLORS.accentAmber,
+      onClick: () => setGameState(GAME_STATES.PLAYING)
+    });
+    drawUiButton("btn-restart", cx - 105, py + 130, 210, 34, "RESTART LEVEL (R)", {
+      onClick: () => {
+        resetLevel();
+        setGameState(GAME_STATES.PLAYING);
+      }
+    });
+    drawUiButton("btn-menu", cx - 105, py + 174, 210, 34, "MAIN MENU", {
+      onClick: () => setGameState(GAME_STATES.MENU)
+    });
+    return;
   }
+
+  const cy = CONFIG.HEIGHT * 0.34;
+  const isWin = state.gameState === GAME_STATES.WIN;
+  const title = isWin ? "QUARRY STABILIZED — WIN" : "FRACTURE CASCADE — LOSE";
+  const accent = isWin ? CONFIG.COLORS.accentSuccess : CONFIG.COLORS.accentDanger;
+  const subtitle = isWin
+    ? state.levelIndex + 1 < CONFIG.LEVELS.length
+      ? "Level 2 Unlocked! Proceed or replay."
+      : "All fracture zones calibrated."
+    : "Press R to restart";
 
   ctx.save();
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.shadowColor = "rgba(0, 0, 0, 0.72)";
   ctx.shadowBlur = 14;
-
   ctx.fillStyle = accent;
   ctx.font = CONFIG.FONTS.title;
   ctx.fillText(title, cx, cy - 14);
-
   ctx.shadowBlur = 8;
   ctx.fillStyle = CONFIG.COLORS.textMuted;
   ctx.font = CONFIG.FONTS.subtitle;
   ctx.fillText(subtitle, cx, cy + 20);
   ctx.restore();
+
+  if (isWin && state.levelIndex + 1 < CONFIG.LEVELS.length) {
+    drawUiButton("btn-next", cx - 110, cy + 56, 220, 40, "NEXT LEVEL", {
+      primary: true,
+      accent: CONFIG.COLORS.accentSuccess,
+      onClick: () => startLevel(state.levelIndex + 1, true)
+    });
+  }
+
+  drawUiButton("btn-end-restart", cx - 110, cy + 108, 220, 36, "RESTART (R)", {
+    primary: !isWin,
+    onClick: () => {
+      resetLevel();
+      setGameState(GAME_STATES.PLAYING);
+    }
+  });
+  drawUiButton("btn-end-menu", cx - 110, cy + 154, 220, 34, "MAIN MENU", {
+    onClick: () => setGameState(GAME_STATES.MENU)
+  });
 }
 
 function renderDebugOverlay() {
@@ -2815,7 +3196,7 @@ function renderAlignmentNeedleGauge(cx, cy, radius, value, tier) {
 }
 
 function renderHud() {
-  if (state.gameState !== GAME_STATES.PLAYING) return;
+  if (state.gameState !== GAME_STATES.PLAYING || state.levelIntro.active) return;
 
   const hud = CONFIG.HUD;
   const pad = hud.pad;
@@ -3457,6 +3838,7 @@ function renderShards() {
 }
 
 function render() {
+  state.uiButtons = [];
   ctx.clearRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
 
   /* Apply screen shake to world layers while keeping the HUD crisp */
@@ -3510,6 +3892,7 @@ function loop(timestamp) {
 }
 
 function init() {
+  state.unlockedLevel = loadUnlockedLevel();
   initBackgroundCaches();
   initEmbers();
   loadLevel(0);
