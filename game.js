@@ -104,17 +104,88 @@ const bgCache = {
 /* Transparent obsidian-glass bridges spanning between rock pillars */
 let bridges = [];
 
+function generateStressPattern(bridge, seed) {
+  const rng = createSeededRng(seed);
+  const w = bridge.w;
+  const h = bridge.h;
+  const bands = [];
+  const lines = [];
+
+  /* Stress concentration focal nodes along the bridge span */
+  const focusCount = 2 + Math.floor(rng() * 2);
+  const foci = [];
+  for (let i = 0; i < focusCount; i++) {
+    const seg = w / focusCount;
+    foci.push({
+      x: seg * i + seg * (0.28 + rng() * 0.44),
+      y: h * (0.22 + rng() * 0.56),
+      rx: 28 + rng() * 44,
+      ry: 10 + rng() * 16,
+      phase: rng() * Math.PI * 2
+    });
+  }
+
+  /* Soft curved photoelastic fringe bands between focal stress nodes */
+  for (let i = 0; i < 6; i++) {
+    const t = i / 5;
+    const x0 = w * (0.04 + t * 0.12);
+    const x1 = w * (0.86 + (rng() - 0.5) * 0.08);
+    const yBase = h * (0.18 + t * 0.64);
+    const amp = 4 + rng() * 8;
+    const freq = 1.4 + rng() * 1.8;
+    const phase = rng() * Math.PI * 2;
+    const pts = [];
+    const steps = 18;
+    for (let s = 0; s <= steps; s++) {
+      const u = s / steps;
+      const px = x0 + (x1 - x0) * u;
+      const py = yBase + Math.sin(u * Math.PI * freq + phase) * amp;
+      pts.push({ x: px, y: py });
+    }
+    bands.push({
+      points: pts,
+      thickness: 3.5 + rng() * 4.5,
+      hueOffset: (i * 58 + seed * 7) % 360
+    });
+  }
+
+  /* Crisp curved isochromatic fringe contours wrapping around focal points */
+  for (const focus of foci) {
+    const ringCount = 3 + Math.floor(rng() * 2);
+    for (let r = 0; r < ringCount; r++) {
+      const scale = 0.42 + r * 0.28;
+      lines.push({
+        cx: focus.x,
+        cy: focus.y,
+        rx: focus.rx * scale,
+        ry: focus.ry * scale,
+        tilt: (rng() - 0.5) * 0.35,
+        hueOffset: (r * 74 + Math.round(focus.phase * 57)) % 360,
+        lineWidth: 1.2 + (r === 0 ? 0.5 : 0)
+      });
+    }
+  }
+
+  return { foci, bands, lines };
+}
+
 function initBridges() {
-  bridges = CONFIG.BRIDGES.map((def) => ({
-    x: def.x,
-    y: def.y,
-    w: def.w,
-    h: def.h,
-    targetAngle: def.targetAngle,
-    tolerance: def.tolerance,
-    scanProgress: 0,
-    scanned: false
-  }));
+  bridges = CONFIG.BRIDGES.map((def, idx) => {
+    const bridge = {
+      x: def.x,
+      y: def.y,
+      w: def.w,
+      h: def.h,
+      targetAngle: def.targetAngle,
+      tolerance: def.tolerance,
+      revealAmount: 0,
+      scanProgress: 0,
+      scanned: false,
+      stressPattern: null
+    };
+    bridge.stressPattern = generateStressPattern(bridge, 128800 + idx * 97);
+    return bridge;
+  });
 }
 
 function setGameState(nextState) {
@@ -731,6 +802,71 @@ function drawRockPillar(x, topY, width, seed) {
   ctx.stroke();
 }
 
+function getFringeColor(hueOffset, reveal, alphaScale) {
+  const r = Math.max(0, Math.min(1, reveal));
+  /* Blend from monochrome pale cyan-white at low reveal to rich spectral rainbow fringes at high reveal */
+  const spectralHue = (hueOffset + state.ambientTime * 18) % 360;
+  const sat = 18 + r * 80;
+  const light = 76 - r * 14;
+  const alpha = r * alphaScale;
+  return `hsla(${spectralHue.toFixed(1)}, ${sat.toFixed(0)}%, ${light.toFixed(0)}%, ${alpha.toFixed(3)})`;
+}
+
+function renderBridgeStressPattern(bridge) {
+  const reveal = Math.max(0, Math.min(1, bridge.revealAmount));
+  if (reveal <= 0.001 || !bridge.stressPattern) return;
+
+  const { bands, lines } = bridge.stressPattern;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(bridge.x + 1, bridge.y + 1, bridge.w - 2, bridge.h - 2);
+  ctx.clip();
+  ctx.translate(bridge.x, bridge.y);
+
+  /* Broad spectral stress bands */
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  for (const band of bands) {
+    ctx.beginPath();
+    band.points.forEach((pt, idx) => {
+      if (idx === 0) ctx.moveTo(pt.x, pt.y);
+      else ctx.lineTo(pt.x, pt.y);
+    });
+    ctx.strokeStyle = getFringeColor(band.hueOffset, reveal, 0.34);
+    ctx.lineWidth = band.thickness;
+    ctx.stroke();
+  }
+
+  /* Crisp curved isochromatic contour loops */
+  for (const loop of lines) {
+    ctx.save();
+    ctx.translate(loop.cx, loop.cy);
+    ctx.rotate(loop.tilt);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, loop.rx, loop.ry, 0, 0, Math.PI * 2);
+    ctx.strokeStyle = getFringeColor(loop.hueOffset, reveal, 0.9);
+    ctx.lineWidth = loop.lineWidth;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /* Subtle luminous wash at high reveal */
+  if (reveal > 0.35) {
+    const washAlpha = (reveal - 0.35) * 0.24;
+    const wash = ctx.createLinearGradient(0, 0, bridge.w, 0);
+    wash.addColorStop(0, `hsla(195, 95%, 64%, ${washAlpha.toFixed(3)})`);
+    wash.addColorStop(0.25, `hsla(290, 90%, 66%, ${washAlpha.toFixed(3)})`);
+    wash.addColorStop(0.5, `hsla(35, 98%, 62%, ${washAlpha.toFixed(3)})`);
+    wash.addColorStop(0.75, `hsla(155, 90%, 58%, ${washAlpha.toFixed(3)})`);
+    wash.addColorStop(1, `hsla(210, 95%, 64%, ${washAlpha.toFixed(3)})`);
+    ctx.fillStyle = wash;
+    ctx.fillRect(0, 0, bridge.w, bridge.h);
+  }
+
+  ctx.restore();
+}
+
 function renderBridgesAndPillars() {
   /* Collect unique pillar anchor positions from bridge endpoints */
   const pillars = new Map();
@@ -813,6 +949,9 @@ function renderBridgesAndPillars() {
     ctx.fillStyle = tintGrad;
     ctx.fillRect(b.x, b.y, b.w, b.h);
     ctx.restore();
+
+    /* Hidden photoelastic stress-line pattern (0 opacity until revealAmount > 0) */
+    renderBridgeStressPattern(b);
 
     /* Bright top edge highlight */
     ctx.strokeStyle = CONFIG.COLORS.glassEdgeBright;
