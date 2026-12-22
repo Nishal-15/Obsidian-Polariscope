@@ -48,6 +48,16 @@ const CONFIG = Object.freeze({
   PROBE_OFFSET_Y: -78,
   STATION_HIT_RADIUS_X: 64,
   STATION_HIT_RADIUS_Y: 56,
+  SPOTLIGHT: Object.freeze({
+    pivotX: 480,
+    pivotY: 36,
+    sweepCenterRad: Math.PI / 2,
+    sweepAmpRad: 0.78,
+    angularSpeed: 0.42,
+    halfAngleRad: 0.25,
+    length: 760,
+    darknessAlpha: 0.84
+  }),
   COLORS: Object.freeze({
     skyTop: "#05060a",
     skyMid: "#0d0f18",
@@ -116,6 +126,10 @@ const state = {
     x: CONFIG.STATIONS[0].x,
     y: CONFIG.STATIONS[0].y + CONFIG.PROBE_OFFSET_Y
   },
+  spotlight: {
+    phase: -0.35,
+    angle: CONFIG.SPOTLIGHT.sweepCenterRad
+  },
   embers: [],
   debug: {
     showFps: false,
@@ -130,7 +144,8 @@ const state = {
 const bgCache = {
   sky: null,
   floor: null,
-  cliffs: []
+  cliffs: [],
+  lightMask: null
 };
 
 /* Transparent obsidian-glass bridges spanning between rock pillars */
@@ -608,6 +623,7 @@ function initBackgroundCaches() {
     })
   ];
   bgCache.floor = buildFloorLayer();
+  bgCache.lightMask = createOffscreenCanvas(CONFIG.WIDTH, CONFIG.HEIGHT);
 }
 
 /* ==========================================================================
@@ -952,6 +968,18 @@ function updateStations(dt) {
   }
 }
 
+function updateSpotlight(dt) {
+  const cfg = CONFIG.SPOTLIGHT;
+  if (state.gameState === GAME_STATES.PLAYING) {
+    state.spotlight.phase += cfg.angularSpeed * dt;
+  } else if (state.gameState === GAME_STATES.MENU) {
+    state.spotlight.phase += cfg.angularSpeed * 0.65 * dt;
+  }
+
+  state.spotlight.angle =
+    cfg.sweepCenterRad + Math.sin(state.spotlight.phase) * cfg.sweepAmpRad;
+}
+
 function update(dt) {
   state.frameCount += 1;
   state.ambientTime += dt;
@@ -961,6 +989,7 @@ function update(dt) {
   updateEmbers(dt);
   updateStations(dt);
   updateProbe(dt);
+  updateSpotlight(dt);
 
   if (state.gameState === GAME_STATES.PLAYING) {
     state.time += dt;
@@ -1839,12 +1868,153 @@ function renderAlignmentHud() {
   ctx.restore();
 }
 
+function renderSpotlightAndMask() {
+  const maskCanvas = bgCache.lightMask;
+  if (!maskCanvas) return;
+
+  const cfg = CONFIG.SPOTLIGHT;
+  const px = cfg.pivotX;
+  const py = cfg.pivotY;
+  const angle = state.spotlight.angle;
+  const half = cfg.halfAngleRad;
+  const len = cfg.length;
+
+  const leftX = px + Math.cos(angle - half) * len;
+  const leftY = py + Math.sin(angle - half) * len;
+  const rightX = px + Math.cos(angle + half) * len;
+  const rightY = py + Math.sin(angle + half) * len;
+  const endX = px + Math.cos(angle) * len;
+  const endY = py + Math.sin(angle) * len;
+
+  /* 1. Build darkness mask on offscreen canvas and cut out the spotlight cone */
+  const mctx = maskCanvas.getContext("2d");
+  mctx.globalCompositeOperation = "source-over";
+  mctx.clearRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
+  mctx.fillStyle = `rgba(3, 5, 10, ${cfg.darknessAlpha})`;
+  mctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
+
+  mctx.globalCompositeOperation = "destination-out";
+
+  /* Soft radial cutout along the rotating cone */
+  const coneGrad = mctx.createRadialGradient(px, py, 16, px, py, len);
+  coneGrad.addColorStop(0, "rgba(0, 0, 0, 1)");
+  coneGrad.addColorStop(0.58, "rgba(0, 0, 0, 0.96)");
+  coneGrad.addColorStop(0.84, "rgba(0, 0, 0, 0.62)");
+  coneGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
+
+  /* Draw feathered outer + core cone for softer side edges */
+  const outerHalf = half * 1.24;
+  mctx.fillStyle = "rgba(0, 0, 0, 0.35)";
+  mctx.beginPath();
+  mctx.moveTo(px, py);
+  mctx.lineTo(px + Math.cos(angle - outerHalf) * len, py + Math.sin(angle - outerHalf) * len);
+  mctx.lineTo(px + Math.cos(angle + outerHalf) * len, py + Math.sin(angle + outerHalf) * len);
+  mctx.closePath();
+  mctx.fill();
+
+  mctx.fillStyle = coneGrad;
+  mctx.beginPath();
+  mctx.moveTo(px, py);
+  mctx.lineTo(leftX, leftY);
+  mctx.lineTo(rightX, rightY);
+  mctx.closePath();
+  mctx.fill();
+
+  /* Small cutout halo around the overhead pivot lamp */
+  const lampCut = mctx.createRadialGradient(px, py, 4, px, py, 74);
+  lampCut.addColorStop(0, "rgba(0, 0, 0, 1)");
+  lampCut.addColorStop(1, "rgba(0, 0, 0, 0)");
+  mctx.fillStyle = lampCut;
+  mctx.beginPath();
+  mctx.arc(px, py, 74, 0, Math.PI * 2);
+  mctx.fill();
+
+  /* Faint local visibility glow around the active probe so controls remain readable */
+  const probeCut = mctx.createRadialGradient(
+    state.probe.x,
+    state.probe.y + 42,
+    10,
+    state.probe.x,
+    state.probe.y + 42,
+    120
+  );
+  probeCut.addColorStop(0, "rgba(0, 0, 0, 0.48)");
+  probeCut.addColorStop(0.6, "rgba(0, 0, 0, 0.2)");
+  probeCut.addColorStop(1, "rgba(0, 0, 0, 0)");
+  mctx.fillStyle = probeCut;
+  mctx.beginPath();
+  mctx.arc(state.probe.x, state.probe.y + 42, 120, 0, Math.PI * 2);
+  mctx.fill();
+
+  mctx.globalCompositeOperation = "source-over";
+
+  /* Composite darkness mask over the quarry scene */
+  ctx.drawImage(maskCanvas, 0, 0);
+
+  /* 2. Draw soft additive volumetric light beam */
+  ctx.save();
+  ctx.globalCompositeOperation = "screen";
+  const beamGrad = ctx.createLinearGradient(px, py, endX, endY);
+  beamGrad.addColorStop(0, "rgba(255, 240, 200, 0.28)");
+  beamGrad.addColorStop(0.28, "rgba(180, 232, 255, 0.12)");
+  beamGrad.addColorStop(0.75, "rgba(130, 210, 245, 0.05)");
+  beamGrad.addColorStop(1, "rgba(92, 225, 230, 0)");
+
+  ctx.fillStyle = beamGrad;
+  ctx.beginPath();
+  ctx.moveTo(px, py);
+  ctx.lineTo(leftX, leftY);
+  ctx.lineTo(rightX, rightY);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  /* 3. Draw overhead pivot lamp assembly */
+  ctx.save();
+  /* Mounting strut from top edge */
+  ctx.fillStyle = "#1f2636";
+  ctx.fillRect(px - 6, 0, 12, py - 8);
+  ctx.fillStyle = "#34415c";
+  ctx.fillRect(px - 18, 0, 36, 6);
+
+  /* Rotating lamp housing */
+  ctx.translate(px, py);
+  ctx.rotate(angle - Math.PI / 2);
+
+  ctx.fillStyle = "#151a26";
+  ctx.strokeStyle = "#5c6d8e";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(-12, -10);
+  ctx.lineTo(12, -10);
+  ctx.lineTo(18, 10);
+  ctx.lineTo(-18, 10);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  /* Warm glowing lens aperture */
+  const lensGlow = ctx.createRadialGradient(0, 10, 1, 0, 10, 22);
+  lensGlow.addColorStop(0, "rgba(255, 250, 226, 0.96)");
+  lensGlow.addColorStop(0.4, "rgba(255, 210, 130, 0.65)");
+  lensGlow.addColorStop(1, "rgba(255, 190, 90, 0)");
+  ctx.fillStyle = lensGlow;
+  ctx.beginPath();
+  ctx.arc(0, 10, 22, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = "#fff8dc";
+  ctx.fillRect(-13, 8, 26, 4);
+  ctx.restore();
+}
+
 function render() {
   ctx.clearRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
   renderBackground();
   renderBridgesAndPillars();
   renderStations();
   renderProbe();
+  renderSpotlightAndMask();
   renderStateView();
   renderAlignmentHud();
   renderDebugOverlay();
