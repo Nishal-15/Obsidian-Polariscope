@@ -63,6 +63,37 @@ const CONFIG = Object.freeze({
     length: 760,
     darknessAlpha: 0.84
   }),
+  FONTS: Object.freeze({
+    title: '600 28px "Segoe UI", system-ui, sans-serif',
+    subtitle: '400 14px "Segoe UI", system-ui, sans-serif',
+    hudTitle: '600 13px ui-monospace, "Cascadia Mono", Consolas, monospace',
+    hudValue: '600 12px ui-monospace, "Cascadia Mono", Consolas, monospace',
+    hudLabel: '500 10px ui-monospace, "Cascadia Mono", Consolas, monospace',
+    hudHint: '500 11px ui-monospace, "Cascadia Mono", Consolas, monospace',
+    debug: '600 13px ui-monospace, "Cascadia Mono", Consolas, monospace'
+  }),
+  HUD: Object.freeze({
+    margin: 14,
+    pad: 12,
+    levelName: "LEVEL 1 • VITRIC QUARRY",
+    objective: "Scan all bridges",
+    topLeftW: 268,
+    topLeftH: 108,
+    topRightW: 296,
+    topRightH: 108,
+    meterH: 10,
+    gaugeRadius: 34,
+    gaugeCenterOffsetX: 236,
+    gaugeCenterOffsetY: 76,
+    gaugeNeedleSmooth: 10,
+    hintBarY: 604,
+    hintBarH: 24,
+    hintText: "←/→ or A/D: Station   •   Q/E: Polarizer   •   Z/C / Wheel / Drag: Analyzer   •   P/ESC: Pause   •   F3: FPS",
+    panelBg: "rgba(6, 10, 18, 0.84)",
+    panelBorder: "rgba(148, 178, 212, 0.34)",
+    trackBg: "rgba(255, 255, 255, 0.08)",
+    debugOffsetY: 130
+  }),
   COLORS: Object.freeze({
     skyTop: "#05060a",
     skyMid: "#0d0f18",
@@ -135,6 +166,9 @@ const state = {
     phase: -0.35,
     angle: CONFIG.SPOTLIGHT.sweepCenterRad
   },
+  level: 1,
+  stability: 1,
+  hudNeedle: 0,
   embers: [],
   debug: {
     showFps: false,
@@ -1070,6 +1104,10 @@ function update(dt) {
 
   if (state.gameState === GAME_STATES.PLAYING) {
     state.time += dt;
+    const active = stations[state.activeStationIndex];
+    const targetNeedle = active ? active.alignment : 0;
+    const needleEase = 1 - Math.exp(-CONFIG.HUD.gaugeNeedleSmooth * dt);
+    state.hudNeedle += (targetNeedle - state.hudNeedle) * needleEase;
   }
 }
 
@@ -1928,8 +1966,11 @@ function renderProbe() {
 }
 
 function renderStateView() {
+  /* Active gameplay uses the dedicated canvas HUD panels instead of the center banner */
+  if (state.gameState === GAME_STATES.PLAYING) return;
+
   const cx = CONFIG.WIDTH / 2;
-  const cy = state.gameState === GAME_STATES.PLAYING ? 74 : CONFIG.HEIGHT * 0.24;
+  const cy = CONFIG.HEIGHT * 0.24;
 
   let title = "G1286: OBSIDIAN POLARISCOPE";
   let subtitle = "";
@@ -1940,11 +1981,6 @@ function renderStateView() {
       title = "G1286: OBSIDIAN POLARISCOPE";
       subtitle = "Press ENTER to start  •  F3 for FPS debug";
       accent = CONFIG.COLORS.accentCyan;
-      break;
-    case GAME_STATES.PLAYING:
-      title = "STATE: PLAYING";
-      subtitle = `Active simulation time: ${state.time.toFixed(2)}s  •  P / ESC to pause`;
-      accent = CONFIG.COLORS.textPrimary;
       break;
     case GAME_STATES.PAUSED:
       title = "PAUSED";
@@ -1970,12 +2006,12 @@ function renderStateView() {
   ctx.shadowBlur = 14;
 
   ctx.fillStyle = accent;
-  ctx.font = '600 28px "Segoe UI", system-ui, sans-serif';
+  ctx.font = CONFIG.FONTS.title;
   ctx.fillText(title, cx, cy - 14);
 
   ctx.shadowBlur = 8;
   ctx.fillStyle = CONFIG.COLORS.textMuted;
-  ctx.font = '400 14px "Segoe UI", system-ui, sans-serif';
+  ctx.font = CONFIG.FONTS.subtitle;
   ctx.fillText(subtitle, cx, cy + 20);
   ctx.restore();
 }
@@ -1983,8 +2019,11 @@ function renderStateView() {
 function renderDebugOverlay() {
   if (!state.debug.showFps) return;
 
-  const boxX = 14;
-  const boxY = 14;
+  const boxX = CONFIG.HUD.margin;
+  const boxY =
+    state.gameState === GAME_STATES.PLAYING
+      ? CONFIG.HUD.debugOffsetY
+      : CONFIG.HUD.margin;
   const boxW = 196;
   const boxH = 74;
 
@@ -1996,7 +2035,7 @@ function renderDebugOverlay() {
   ctx.strokeRect(boxX + 0.5, boxY + 0.5, boxW - 1, boxH - 1);
 
   ctx.fillStyle = CONFIG.COLORS.accentCyan;
-  ctx.font = '600 13px ui-monospace, "Cascadia Mono", Consolas, monospace';
+  ctx.font = CONFIG.FONTS.debug;
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
   ctx.fillText(`FPS:   ${state.debug.fps.toFixed(1)}`, boxX + 12, boxY + 11);
@@ -2007,70 +2046,297 @@ function renderDebugOverlay() {
   ctx.restore();
 }
 
-function renderAlignmentHud() {
-  if (state.gameState !== GAME_STATES.PLAYING) return;
-  const active = stations[state.activeStationIndex];
-  const bridge = active ? bridges[active.bridgeIndex] : null;
-  if (!active || !bridge) return;
+function formatTimer(seconds) {
+  const whole = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(whole / 60);
+  const secs = whole % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
 
-  const panelW = 286;
-  const panelH = 80;
-  const px = CONFIG.WIDTH - panelW - 14;
-  const py = 14;
+function drawHudPanel(x, y, w, h, borderColor) {
+  ctx.fillStyle = CONFIG.HUD.panelBg;
+  ctx.strokeStyle = borderColor || CONFIG.HUD.panelBorder;
+  ctx.lineWidth = 1.2;
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
 
-  const alignPct = Math.round(active.alignment * 100);
-  const extPct = Math.round(active.extinction * 100);
-  const tierColor = getTierColor(active.alignmentTier);
-  const tierLabel = active.alignmentTier.toUpperCase();
-  const barX = px + 14;
-  const barY = py + 52;
-  const barW = panelW - 28;
-  const barH = 12;
+  /* Crisp top vitric bevel accent */
+  ctx.fillStyle = "rgba(210, 248, 255, 0.18)";
+  ctx.fillRect(x + 1, y + 1, w - 2, 1.5);
+}
+
+function renderAlignmentNeedleGauge(cx, cy, radius, value, tier) {
+  const startAngle = Math.PI;
+  const endAngle = Math.PI * 2;
+  const clamped = Math.max(0, Math.min(1, value));
+  const closeEnd = startAngle + CONFIG.ALIGNMENT_CLOSE_THRESHOLD * Math.PI;
+  const perfectStart = startAngle + CONFIG.ALIGNMENT_PERFECT_THRESHOLD * Math.PI;
 
   ctx.save();
-  ctx.fillStyle = "rgba(8, 12, 20, 0.84)";
-  ctx.strokeStyle = active.alignmentTier === "wrong" ? "rgba(100, 116, 139, 0.55)" : tierColor;
-  ctx.lineWidth = 1.4;
-  ctx.fillRect(px, py, panelW, panelH);
-  ctx.strokeRect(px + 0.5, py + 0.5, panelW - 1, panelH - 1);
 
-  ctx.font = '600 12px ui-monospace, "Cascadia Mono", Consolas, monospace';
+  /* Recessed gauge backing disc */
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius + 6, startAngle, endAngle);
+  ctx.lineTo(cx + radius + 6, cy + 4);
+  ctx.lineTo(cx - radius - 6, cy + 4);
+  ctx.closePath();
+  ctx.fillStyle = "rgba(4, 7, 14, 0.72)";
+  ctx.fill();
+
+  /* Zone arcs: wrong (slate), close (amber), perfect (teal) */
+  ctx.lineWidth = 6;
+  ctx.lineCap = "butt";
+
+  ctx.strokeStyle = "rgba(100, 116, 139, 0.52)";
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, startAngle, closeEnd);
+  ctx.stroke();
+
+  ctx.strokeStyle = "rgba(244, 185, 66, 0.72)";
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, closeEnd, perfectStart);
+  ctx.stroke();
+
+  ctx.strokeStyle = "rgba(94, 234, 212, 0.85)";
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, perfectStart, endAngle);
+  ctx.stroke();
+
+  /* Minor calibration ticks */
+  ctx.strokeStyle = "rgba(226, 244, 255, 0.5)";
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 8; i++) {
+    const a = startAngle + (i / 8) * Math.PI;
+    const isMajor = i % 2 === 0;
+    const r0 = radius - (isMajor ? 9 : 6);
+    const r1 = radius - 3;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * r0, cy + Math.sin(a) * r0);
+    ctx.lineTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1);
+    ctx.stroke();
+  }
+
+  /* Animated needle */
+  const needleAngle = startAngle + clamped * Math.PI;
+  const needleLen = radius - 2;
+  const tierColor = getTierColor(tier);
+  ctx.strokeStyle = tier === "wrong" ? CONFIG.COLORS.textPrimary : tierColor;
+  ctx.lineWidth = 2.2;
+  if (tier === "perfect") {
+    ctx.shadowColor = CONFIG.COLORS.accentSuccess;
+    ctx.shadowBlur = 8;
+  }
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(cx + Math.cos(needleAngle) * needleLen, cy + Math.sin(needleAngle) * needleLen);
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  /* Needle pivot cap */
+  ctx.fillStyle = "#e6f6ff";
+  ctx.beginPath();
+  ctx.arc(cx, cy, 3.6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "#0a101b";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  /* Numeric percentage & label */
+  ctx.font = CONFIG.FONTS.hudValue;
+  ctx.fillStyle = tier === "wrong" ? CONFIG.COLORS.textMuted : tierColor;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  ctx.fillText(`${Math.round(clamped * 100)}%`, cx, cy + 7);
+
+  ctx.font = CONFIG.FONTS.hudLabel;
+  ctx.fillStyle = CONFIG.COLORS.textMuted;
+  ctx.textBaseline = "bottom";
+  ctx.fillText("ALIGN", cx, cy - radius - 9);
+
+  ctx.restore();
+}
+
+function renderHud() {
+  if (state.gameState !== GAME_STATES.PLAYING) return;
+
+  const hud = CONFIG.HUD;
+  const pad = hud.pad;
+  const active = stations[state.activeStationIndex];
+  const bridge = active ? bridges[active.bridgeIndex] : null;
+
+  /* ----------------------------------------------------------------------
+     TOP-LEFT PANEL: Level name, objective, bridges scanned, timer, stability
+     ---------------------------------------------------------------------- */
+  const lx = hud.margin;
+  const ly = hud.margin;
+  const lw = hud.topLeftW;
+  const lh = hud.topLeftH;
+
+  ctx.save();
+  drawHudPanel(lx, ly, lw, lh, hud.panelBorder);
+
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
+
+  /* Level name */
+  ctx.font = CONFIG.FONTS.hudTitle;
+  ctx.fillStyle = CONFIG.COLORS.accentCyan;
+  ctx.fillText(hud.levelName, lx + pad, ly + 10);
+
+  /* Timer (top-right inside left panel) */
+  ctx.font = CONFIG.FONTS.hudValue;
   ctx.fillStyle = CONFIG.COLORS.textPrimary;
-  ctx.fillText(`ST-0${state.activeStationIndex + 1} • ${tierLabel}`, px + 14, py + 12);
+  ctx.textAlign = "right";
+  ctx.fillText(formatTimer(state.time), lx + lw - pad, ly + 11);
+
+  /* Objective */
+  ctx.textAlign = "left";
+  ctx.font = CONFIG.FONTS.hudLabel;
+  ctx.fillStyle = CONFIG.COLORS.textMuted;
+  ctx.fillText(`OBJ: ${hud.objective}`, lx + pad, ly + 31);
+
+  /* Bridges scanned x/y + mini status pips */
+  const totalBridges = bridges.length;
+  const scannedCount = bridges.reduce((acc, b) => acc + (b.scanned ? 1 : 0), 0);
+  ctx.font = CONFIG.FONTS.hudValue;
+  ctx.fillStyle = scannedCount === totalBridges ? CONFIG.COLORS.accentSuccess : CONFIG.COLORS.textPrimary;
+  ctx.fillText(`BRIDGES ${scannedCount}/${totalBridges}`, lx + pad, ly + 49);
+
+  for (let i = 0; i < totalBridges; i++) {
+    const pipX = lx + lw - pad - (totalBridges - i) * 18 + 4;
+    const pipY = ly + 50;
+    const b = bridges[i];
+    ctx.fillStyle = b.scanned
+      ? CONFIG.COLORS.accentSuccess
+      : b.scanProgress > 0
+        ? CONFIG.COLORS.accentAmber
+        : "rgba(148, 178, 212, 0.22)";
+    ctx.fillRect(pipX, pipY, 13, 9);
+    ctx.strokeStyle = "rgba(210, 248, 255, 0.35)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(pipX + 0.5, pipY + 0.5, 12, 8);
+  }
+
+  /* Stability meter */
+  const stabPct = Math.round(Math.max(0, Math.min(1, state.stability)) * 100);
+  const stabColor =
+    state.stability > 0.6
+      ? CONFIG.COLORS.accentSuccess
+      : state.stability > 0.3
+        ? CONFIG.COLORS.accentAmber
+        : CONFIG.COLORS.accentDanger;
+
+  ctx.font = CONFIG.FONTS.hudLabel;
+  ctx.fillStyle = CONFIG.COLORS.textMuted;
+  ctx.fillText("STABILITY", lx + pad, ly + 71);
 
   ctx.textAlign = "right";
-  ctx.fillStyle = active.alignmentTier === "wrong" ? CONFIG.COLORS.textMuted : tierColor;
-  ctx.fillText(`${alignPct}%`, px + panelW - 14, py + 12);
+  ctx.fillStyle = stabColor;
+  ctx.fillText(`${stabPct}%`, lx + lw - pad, ly + 71);
 
-  ctx.font = '400 11px ui-monospace, "Cascadia Mono", Consolas, monospace';
-  ctx.textAlign = "left";
-  ctx.fillStyle = CONFIG.COLORS.textMuted;
-  const lightTag = bridge.inLight ? "LIT" : "OUT OF LIGHT";
-  ctx.fillText(`Ext: ${extPct}%  •  Err: ${Math.round(active.angleError)}°  •  ${lightTag}`, px + 14, py + 31);
+  const barX = lx + pad;
+  const barY = ly + 86;
+  const barW = lw - pad * 2;
+  const barH = hud.meterH;
 
-  /* Alignment meter bar */
-  ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+  ctx.fillStyle = hud.trackBg;
   ctx.fillRect(barX, barY, barW, barH);
-
-  const barGrad = ctx.createLinearGradient(barX, 0, barX + barW, 0);
-  if (active.alignmentTier === "perfect") {
-    barGrad.addColorStop(0, "#5ce1e6");
-    barGrad.addColorStop(1, "#5eead4");
-  } else if (active.alignmentTier === "close") {
-    barGrad.addColorStop(0, "#d97706");
-    barGrad.addColorStop(1, "#f4b942");
-  } else {
-    barGrad.addColorStop(0, "#334155");
-    barGrad.addColorStop(1, "#64748b");
-  }
-  ctx.fillStyle = barGrad;
-  ctx.fillRect(barX, barY, barW * active.alignment, barH);
-
-  ctx.strokeStyle = "rgba(210, 248, 255, 0.35)";
+  ctx.fillStyle = stabColor;
+  ctx.fillRect(barX, barY, barW * Math.max(0, Math.min(1, state.stability)), barH);
+  ctx.strokeStyle = "rgba(210, 248, 255, 0.3)";
   ctx.lineWidth = 1;
   ctx.strokeRect(barX + 0.5, barY + 0.5, barW - 1, barH - 1);
+  ctx.restore();
+
+  /* ----------------------------------------------------------------------
+     TOP-RIGHT PANEL: Active station info, angle readouts, needle gauge
+     ---------------------------------------------------------------------- */
+  if (active && bridge) {
+    const rw = hud.topRightW;
+    const rh = hud.topRightH;
+    const rx = CONFIG.WIDTH - rw - hud.margin;
+    const ry = hud.margin;
+
+    const tierColor = getTierColor(active.alignmentTier);
+    const tierLabel = active.alignmentTier.toUpperCase();
+    const borderCol = active.alignmentTier === "wrong" ? hud.panelBorder : tierColor;
+    const polDeg = Math.round(wrapAngle(active.polarizerAngle));
+    const anaDeg = Math.round(wrapAngle(active.analyzerAngle));
+    const crossDeg = Math.round(axialAngleDiff(active.analyzerAngle, active.polarizerAngle));
+    const lightTag = bridge.inLight ? "LIT" : "OUT OF LIGHT";
+
+    ctx.save();
+    drawHudPanel(rx, ry, rw, rh, borderCol);
+
+    /* Station header */
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.font = CONFIG.FONTS.hudTitle;
+    ctx.fillStyle = CONFIG.COLORS.textPrimary;
+    ctx.fillText(`ST-0${state.activeStationIndex + 1}`, rx + pad, ry + 10);
+
+    ctx.font = CONFIG.FONTS.hudLabel;
+    ctx.fillStyle = active.alignmentTier === "wrong" ? CONFIG.COLORS.textMuted : tierColor;
+    ctx.fillText(`• ${tierLabel}`, rx + pad + 44, ry + 12);
+
+    ctx.fillStyle = bridge.inLight ? CONFIG.COLORS.accentSuccess : CONFIG.COLORS.accentAmber;
+    ctx.fillText(lightTag, rx + pad, ry + 30);
+
+    /* Angle readouts */
+    ctx.font = CONFIG.FONTS.hudValue;
+    ctx.fillStyle = CONFIG.COLORS.polarizerAccent;
+    ctx.fillText(`P: ${String(polDeg).padStart(3, " ")}°`, rx + pad, ry + 50);
+
+    ctx.fillStyle = CONFIG.COLORS.analyzerAccent;
+    ctx.fillText(`A: ${String(anaDeg).padStart(3, " ")}°`, rx + pad + 82, ry + 50);
+
+    ctx.font = CONFIG.FONTS.hudLabel;
+    ctx.fillStyle = CONFIG.COLORS.textMuted;
+    ctx.fillText(
+      `CROSS Δ: ${crossDeg}°  •  ERR: ${Math.round(active.angleError)}°`,
+      rx + pad,
+      ry + 71
+    );
+
+    ctx.fillText(
+      `EXT: ${Math.round(active.extinction * 100)}%  •  TGT: ${bridge.targetAngle}° ±${bridge.tolerance}°`,
+      rx + pad,
+      ry + 87
+    );
+
+    /* Semicircular alignment needle gauge */
+    renderAlignmentNeedleGauge(
+      rx + hud.gaugeCenterOffsetX,
+      ry + hud.gaugeCenterOffsetY,
+      hud.gaugeRadius,
+      state.hudNeedle,
+      active.alignmentTier
+    );
+
+    ctx.restore();
+  }
+
+  /* ----------------------------------------------------------------------
+     BOTTOM CONTROL HINTS STRIP
+     ---------------------------------------------------------------------- */
+  ctx.save();
+  ctx.font = CONFIG.FONTS.hudHint;
+  const textW = ctx.measureText(hud.hintText).width;
+  const hintW = Math.min(CONFIG.WIDTH - hud.margin * 2, textW + 28);
+  const hintH = hud.hintBarH;
+  const hintX = (CONFIG.WIDTH - hintW) / 2;
+  const hintY = hud.hintBarY;
+
+  ctx.fillStyle = "rgba(6, 10, 18, 0.78)";
+  ctx.strokeStyle = "rgba(148, 178, 212, 0.28)";
+  ctx.lineWidth = 1;
+  ctx.fillRect(hintX, hintY, hintW, hintH);
+  ctx.strokeRect(hintX + 0.5, hintY + 0.5, hintW - 1, hintH - 1);
+
+  ctx.fillStyle = CONFIG.COLORS.textMuted;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(hud.hintText, CONFIG.WIDTH / 2, hintY + hintH / 2 + 0.5);
   ctx.restore();
 }
 
@@ -2223,7 +2489,7 @@ function render() {
   renderSpotlightAndMask();
   renderBridgeStatusLabels();
   renderStateView();
-  renderAlignmentHud();
+  renderHud();
   renderDebugOverlay();
 }
 
