@@ -76,6 +76,22 @@ const CONFIG = Object.freeze({
   BRIDGE_SCAN_DECAY_RATE: 0.12,
   BRIDGE_FLASH_DECAY_RATE: 1.5,
   BRIDGE_MIN_LIT_RATIO: 0.35,
+  CLEAVAGE: Object.freeze({
+    segments: 10,
+    jitter: 9,
+    shardCountPerStep: 4,
+    burstShards: 12,
+    maxShards: 180,
+    shardGravity: 420,
+    damageRadius: 32,
+    fadeDuration: 2.6,
+    warningCore: "#ffd1b3",
+    warningLine: "#ff6b4a",
+    warningGlow: "rgba(255, 92, 64, 0.85)",
+    warningBand: "rgba(255, 86, 56, 0.14)",
+    shatterCore: "#fff5ec",
+    shatterEdge: "#5ce1e6"
+  }),
   PROBE_SLIDE_SPEED: 11,
   PROBE_OFFSET_Y: -78,
   STATION_HIT_RADIUS_X: 64,
@@ -200,6 +216,8 @@ const state = {
   hasAdjustedFilter: false,
   stability: 1,
   hudNeedle: 0,
+  cleavagePlanes: [],
+  shards: [],
   embers: [],
   debug: {
     showFps: false,
@@ -410,6 +428,181 @@ function initBridges(bridgeDefs, levelSeedOffset = 0) {
   });
 }
 
+function buildCleavagePath(startX, startY, dirX, dirY, length, seed) {
+  const rng = createSeededRng(seed);
+  const mag = Math.hypot(dirX, dirY) || 1;
+  const nx = dirX / mag;
+  const ny = dirY / mag;
+  const px = -ny;
+  const py = nx;
+  const segs = CONFIG.CLEAVAGE.segments;
+  const points = [{ x: startX, y: startY, branches: [] }];
+
+  for (let i = 1; i <= segs; i++) {
+    const t = i / segs;
+    const isEnd = i === segs;
+    const offset = isEnd ? 0 : (rng() - 0.5) * 2 * CONFIG.CLEAVAGE.jitter;
+    const bx = startX + nx * length * t + px * offset;
+    const by = startY + ny * length * t + py * offset;
+    const branches = [];
+
+    if (!isEnd && rng() < 0.65) {
+      const side = rng() < 0.5 ? -1 : 1;
+      const bLen = 14 + rng() * 24;
+      const bSpread = (0.35 + rng() * 0.55) * side;
+      branches.push({
+        x: bx + (nx * Math.cos(bSpread) - ny * Math.sin(bSpread)) * bLen,
+        y: by + (nx * Math.sin(bSpread) + ny * Math.cos(bSpread)) * bLen
+      });
+    }
+
+    points.push({ x: bx, y: by, branches });
+  }
+
+  return { points, nx, ny, px, py };
+}
+
+function initCleavagePlanes(defs, levelSeedOffset = 0) {
+  state.shards = [];
+  if (!defs || defs.length === 0) {
+    state.cleavagePlanes = [];
+    return;
+  }
+
+  state.cleavagePlanes = defs.map((def, idx) => {
+    const length = def.length || 220;
+    const built = buildCleavagePath(
+      def.startX,
+      def.startY,
+      def.dirX,
+      def.dirY,
+      length,
+      129100 + levelSeedOffset + idx * 131
+    );
+    return {
+      startX: def.startX,
+      startY: def.startY,
+      dirX: built.nx,
+      dirY: built.ny,
+      perpX: built.px,
+      perpY: built.py,
+      length,
+      warnAt: def.warnAt !== undefined ? def.warnAt : 3,
+      warningDuration: def.warningDuration !== undefined ? def.warningDuration : 2.2,
+      shatterDuration: def.shatterDuration !== undefined ? def.shatterDuration : 1.1,
+      repeatEvery: def.repeatEvery || 0,
+      points: built.points,
+      phase: "idle", // "idle" | "warning" | "shattering" | "done"
+      timer: 0,
+      progress: 0,
+      lastSpawnedSeg: 0,
+      alpha: 1,
+      damaged: false
+    };
+  });
+}
+
+function spawnShards(x, y, count, dirX, dirY) {
+  const palette = ["#e2fbff", "#5ce1e6", "#ffb088", "#94a3b8", "#c4b5fd"];
+  for (let i = 0; i < count; i++) {
+    if (state.shards.length >= CONFIG.CLEAVAGE.maxShards) {
+      state.shards.shift();
+    }
+    const spread = (Math.random() - 0.5) * Math.PI * 1.4;
+    const baseAngle = Math.atan2(dirY, dirX) + spread;
+    const speed = 70 + Math.random() * 190;
+    state.shards.push({
+      x,
+      y,
+      vx: Math.cos(baseAngle) * speed,
+      vy: Math.sin(baseAngle) * speed - 90 - Math.random() * 110,
+      rot: Math.random() * Math.PI * 2,
+      vRot: (Math.random() - 0.5) * 14,
+      size: 2.5 + Math.random() * 5,
+      life: 0,
+      maxLife: 0.55 + Math.random() * 0.65,
+      color: palette[Math.floor(Math.random() * palette.length)]
+    });
+  }
+}
+
+function updateCleavagePlanes(dt) {
+  const isPlaying = state.gameState === GAME_STATES.PLAYING;
+
+  /* Always finish animating active shard particles when paused? Only advance in PLAYING */
+  if (!isPlaying) return;
+
+  for (const plane of state.cleavagePlanes) {
+    plane.timer += dt;
+
+    if (plane.phase === "idle") {
+      if (plane.timer >= plane.warnAt) {
+        plane.phase = "warning";
+        plane.timer = 0;
+        plane.progress = 0;
+        plane.alpha = 1;
+        plane.damaged = false;
+      }
+    } else if (plane.phase === "warning") {
+      if (plane.timer >= plane.warningDuration) {
+        plane.phase = "shattering";
+        plane.timer = 0;
+        plane.progress = 0;
+        plane.lastSpawnedSeg = 0;
+        plane.alpha = 1;
+        spawnShards(plane.startX, plane.startY, CONFIG.CLEAVAGE.burstShards, plane.dirX, plane.dirY);
+      }
+    } else if (plane.phase === "shattering") {
+      plane.progress = Math.min(1, plane.timer / Math.max(0.05, plane.shatterDuration));
+      const segFloat = plane.progress * (plane.points.length - 1);
+      const segIdx = Math.floor(segFloat);
+
+      while (plane.lastSpawnedSeg < segIdx) {
+        plane.lastSpawnedSeg += 1;
+        const pt = plane.points[plane.lastSpawnedSeg];
+        if (pt) {
+          spawnShards(pt.x, pt.y, CONFIG.CLEAVAGE.shardCountPerStep, plane.dirX, plane.dirY);
+        }
+      }
+
+      if (plane.progress >= 1) {
+        plane.phase = "done";
+        plane.timer = 0;
+      }
+    } else if (plane.phase === "done") {
+      plane.alpha = Math.max(0, 1 - plane.timer / CONFIG.CLEAVAGE.fadeDuration);
+      if (plane.repeatEvery > 0 && plane.timer >= plane.repeatEvery) {
+        plane.phase = "warning";
+        plane.timer = 0;
+        plane.progress = 0;
+        plane.alpha = 1;
+        plane.damaged = false;
+      }
+    }
+  }
+
+  /* Update flying glass/obsidian shard particles */
+  for (let i = state.shards.length - 1; i >= 0; i--) {
+    const sh = state.shards[i];
+    sh.life += dt;
+    if (sh.life >= sh.maxLife) {
+      state.shards.splice(i, 1);
+      continue;
+    }
+    sh.vy += CONFIG.CLEAVAGE.shardGravity * dt;
+    sh.x += sh.vx * dt;
+    sh.y += sh.vy * dt;
+    sh.rot += sh.vRot * dt;
+
+    /* Subtle floor bounce */
+    if (sh.y > CONFIG.HEIGHT - 6 && sh.vy > 0) {
+      sh.y = CONFIG.HEIGHT - 6;
+      sh.vy *= -0.35;
+      sh.vx *= 0.72;
+    }
+  }
+}
+
 function loadLevel(index) {
   const clampedIndex = Math.max(0, Math.min(CONFIG.LEVELS.length - 1, index));
   const lvl = CONFIG.LEVELS[clampedIndex];
@@ -428,6 +621,7 @@ function loadLevel(index) {
 
   initBridges(lvl.bridges, clampedIndex * 503);
   initStations(lvl.stations);
+  initCleavagePlanes(lvl.hasCleavagePlanes ? lvl.cleavagePlanes : [], clampedIndex * 317);
 
   state.activeStationIndex = 0;
   if (stations[0]) {
@@ -1199,6 +1393,7 @@ function update(dt) {
   updateStations(dt);
   updateProbe(dt);
   updateSpotlight(dt);
+  updateCleavagePlanes(dt);
 
   if (state.gameState === GAME_STATES.PLAYING) {
     state.time += dt;
@@ -2637,6 +2832,170 @@ function renderSpotlightAndMask() {
   ctx.restore();
 }
 
+function renderCleavagePlanes() {
+  const cfg = CONFIG.CLEAVAGE;
+
+  for (const plane of state.cleavagePlanes) {
+    if (plane.phase === "idle" || plane.alpha <= 0.01) continue;
+    const pts = plane.points;
+    if (pts.length < 2) continue;
+
+    ctx.save();
+
+    if (plane.phase === "warning") {
+      const u = Math.max(0, Math.min(1, plane.timer / Math.max(0.05, plane.warningDuration)));
+      const flickerFreq = 10 + u * 26;
+      const flicker = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(state.ambientTime * flickerFreq));
+      const endPt = pts[pts.length - 1];
+
+      /* Danger corridor telegraph along the crack direction */
+      ctx.strokeStyle = `rgba(255, 86, 56, ${(0.08 + u * 0.16 * flicker).toFixed(3)})`;
+      ctx.lineWidth = 18 + u * 12;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(plane.startX, plane.startY);
+      ctx.lineTo(endPt.x, endPt.y);
+      ctx.stroke();
+
+      /* Thin glowing jagged warning line + flicker */
+      ctx.strokeStyle = cfg.warningLine;
+      ctx.shadowColor = cfg.warningGlow;
+      ctx.shadowBlur = 8 + u * 10;
+      ctx.globalAlpha = 0.35 + flicker * 0.65;
+      ctx.lineWidth = 1.4 + u * 1.4;
+      ctx.setLineDash([8, 5]);
+      ctx.beginPath();
+      pts.forEach((p, idx) => {
+        if (idx === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      /* Bright inner hairline core */
+      ctx.strokeStyle = cfg.warningCore;
+      ctx.lineWidth = 0.9;
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+
+      /* Origin telegraph reticle with countdown arc to shatter */
+      const ringR = 14 + (1 - u) * 6;
+      ctx.globalAlpha = 0.9;
+      ctx.strokeStyle = "rgba(255, 110, 72, 0.35)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(plane.startX, plane.startY, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = cfg.warningLine;
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(plane.startX, plane.startY, ringR, -Math.PI / 2, -Math.PI / 2 + u * Math.PI * 2);
+      ctx.stroke();
+
+      if (u > 0.3) {
+        ctx.font = CONFIG.FONTS.hudLabel;
+        ctx.fillStyle = cfg.warningCore;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "bottom";
+        ctx.fillText("!", plane.startX, plane.startY - ringR - 4);
+      }
+    } else if (plane.phase === "shattering" || plane.phase === "done") {
+      const segFloat =
+        plane.phase === "done"
+          ? pts.length - 1
+          : plane.progress * (pts.length - 1);
+      const fullIdx = Math.floor(segFloat);
+      const frac = segFloat - fullIdx;
+
+      let headX = pts[Math.min(fullIdx, pts.length - 1)].x;
+      let headY = pts[Math.min(fullIdx, pts.length - 1)].y;
+
+      ctx.globalAlpha = plane.alpha;
+
+      /* Glowing vitric crack halo */
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i <= fullIdx && i < pts.length; i++) {
+        ctx.lineTo(pts[i].x, pts[i].y);
+      }
+      if (fullIdx < pts.length - 1 && frac > 0) {
+        const a = pts[fullIdx];
+        const b = pts[fullIdx + 1];
+        headX = a.x + (b.x - a.x) * frac;
+        headY = a.y + (b.y - a.y) * frac;
+        ctx.lineTo(headX, headY);
+      }
+
+      ctx.strokeStyle = plane.phase === "shattering" ? cfg.warningLine : cfg.shatterEdge;
+      ctx.shadowColor = plane.phase === "shattering" ? cfg.warningGlow : "rgba(92, 225, 230, 0.7)";
+      ctx.shadowBlur = plane.phase === "shattering" ? 14 : 6;
+      ctx.lineWidth = plane.phase === "shattering" ? 4.2 : 2.2;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.stroke();
+
+      /* White-hot fracture core */
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = cfg.shatterCore;
+      ctx.lineWidth = plane.phase === "shattering" ? 1.8 : 1.0;
+      ctx.stroke();
+
+      /* Branching micro-cracks */
+      ctx.strokeStyle = "rgba(220, 248, 255, 0.75)";
+      ctx.lineWidth = 1.1;
+      for (let i = 1; i <= fullIdx && i < pts.length; i++) {
+        const pt = pts[i];
+        for (const br of pt.branches) {
+          ctx.beginPath();
+          ctx.moveTo(pt.x, pt.y);
+          ctx.lineTo(br.x, br.y);
+          ctx.stroke();
+        }
+      }
+
+      /* Active shatter head spark */
+      if (plane.phase === "shattering") {
+        const spark = ctx.createRadialGradient(headX, headY, 1, headX, headY, 20);
+        spark.addColorStop(0, "rgba(255, 255, 255, 1)");
+        spark.addColorStop(0.4, "rgba(255, 150, 90, 0.78)");
+        spark.addColorStop(1, "rgba(255, 90, 50, 0)");
+        ctx.fillStyle = spark;
+        ctx.beginPath();
+        ctx.arc(headX, headY, 20, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
+  }
+}
+
+function renderShards() {
+  if (state.shards.length === 0) return;
+
+  ctx.save();
+  for (const sh of state.shards) {
+    const fade = 1 - sh.life / sh.maxLife;
+    ctx.save();
+    ctx.translate(sh.x, sh.y);
+    ctx.rotate(sh.rot);
+    ctx.globalAlpha = fade;
+    ctx.fillStyle = sh.color;
+    ctx.beginPath();
+    ctx.moveTo(0, -sh.size);
+    ctx.lineTo(sh.size * 0.72, sh.size * 0.45);
+    ctx.lineTo(-sh.size * 0.58, sh.size * 0.65);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.75)";
+    ctx.lineWidth = 0.6;
+    ctx.stroke();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
 function render() {
   ctx.clearRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
   renderBackground();
@@ -2644,6 +3003,8 @@ function render() {
   renderStations();
   renderProbe();
   renderSpotlightAndMask();
+  renderCleavagePlanes();
+  renderShards();
   renderBridgeStatusLabels();
   renderStateView();
   renderHud();
