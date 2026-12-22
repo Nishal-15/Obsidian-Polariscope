@@ -21,6 +21,12 @@ const CONFIG = Object.freeze({
   FLOOR_Y: 454,
   PARALLAX_MARGIN: 64,
   EMBER_COUNT: 42,
+  PILLAR_WIDTH: 44,
+  BRIDGES: Object.freeze([
+    Object.freeze({ x: 112, y: 238, w: 224, h: 24, targetAngle: 28, tolerance: 12 }),
+    Object.freeze({ x: 368, y: 312, w: 224, h: 24, targetAngle: 74, tolerance: 12 }),
+    Object.freeze({ x: 624, y: 256, w: 224, h: 24, targetAngle: 128, tolerance: 12 })
+  ]),
   COLORS: Object.freeze({
     skyTop: "#05060a",
     skyMid: "#0d0f18",
@@ -41,6 +47,15 @@ const CONFIG = Object.freeze({
     floorBottom: "#040508",
     floorGrid: "rgba(110, 135, 175, 0.08)",
     frameStroke: "#262d3d",
+    pillarTop: "#1a1f2d",
+    pillarMid: "#10131c",
+    pillarBottom: "#06070b",
+    pillarEdge: "rgba(130, 175, 220, 0.24)",
+    glassTop: "rgba(148, 226, 245, 0.22)",
+    glassMid: "rgba(86, 162, 206, 0.13)",
+    glassBottom: "rgba(42, 92, 138, 0.20)",
+    glassEdgeBright: "rgba(210, 248, 255, 0.78)",
+    glassEdgeBottom: "rgba(92, 225, 230, 0.42)",
     textPrimary: "#e6e9f0",
     textMuted: "#8d98ad",
     accentCyan: "#5ce1e6",
@@ -85,6 +100,22 @@ const bgCache = {
   floor: null,
   cliffs: []
 };
+
+/* Transparent obsidian-glass bridges spanning between rock pillars */
+let bridges = [];
+
+function initBridges() {
+  bridges = CONFIG.BRIDGES.map((def) => ({
+    x: def.x,
+    y: def.y,
+    w: def.w,
+    h: def.h,
+    targetAngle: def.targetAngle,
+    tolerance: def.tolerance,
+    scanProgress: 0,
+    scanned: false
+  }));
+}
 
 function setGameState(nextState) {
   if (!Object.values(GAME_STATES).includes(nextState)) {
@@ -630,9 +661,190 @@ function renderBackground() {
   ctx.strokeRect(1, 1, CONFIG.WIDTH - 2, CONFIG.HEIGHT - 2);
 }
 
+/* ==========================================================================
+   ROCK PILLARS & GLASS BRIDGES
+   ========================================================================== */
+function drawRockPillar(x, topY, width, seed) {
+  const bottomY = CONFIG.HEIGHT;
+  const rng = createSeededRng(seed);
+  const half = width / 2;
+  const cx = x;
+
+  const leftTop = cx - half + 2;
+  const rightTop = cx + half - 2;
+  const leftBot = cx - half - 10;
+  const rightBot = cx + half + 10;
+
+  /* Base obsidian column silhouette */
+  const grad = ctx.createLinearGradient(cx - half, topY, cx + half, topY);
+  grad.addColorStop(0, CONFIG.COLORS.pillarBottom);
+  grad.addColorStop(0.32, CONFIG.COLORS.pillarTop);
+  grad.addColorStop(0.7, CONFIG.COLORS.pillarMid);
+  grad.addColorStop(1, CONFIG.COLORS.pillarBottom);
+
+  ctx.beginPath();
+  ctx.moveTo(leftTop - 2, topY + 6);
+  ctx.lineTo(leftTop + 6, topY - 8);
+  ctx.lineTo(cx, topY - 12);
+  ctx.lineTo(rightTop - 6, topY - 6);
+  ctx.lineTo(rightTop + 2, topY + 6);
+  ctx.lineTo(rightBot, bottomY);
+  ctx.lineTo(leftBot, bottomY);
+  ctx.closePath();
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  /* Vertical facet planes for fractured basalt/obsidian look */
+  for (let i = 0; i < 3; i++) {
+    const t0 = 0.14 + i * 0.28 + (rng() - 0.5) * 0.06;
+    const t1 = t0 + 0.18 + rng() * 0.08;
+    ctx.beginPath();
+    ctx.moveTo(leftTop + width * t0, topY + 2);
+    ctx.lineTo(leftTop + width * t1, topY + 4);
+    ctx.lineTo(leftBot + (rightBot - leftBot) * (t1 + 0.04), bottomY);
+    ctx.lineTo(leftBot + (rightBot - leftBot) * (t0 - 0.02), bottomY);
+    ctx.closePath();
+    ctx.fillStyle = i % 2 === 0
+      ? "rgba(255, 255, 255, 0.032)"
+      : "rgba(0, 0, 0, 0.18)";
+    ctx.fill();
+  }
+
+  /* Cap ledge where glass bridge seats */
+  ctx.fillStyle = "#22293a";
+  ctx.fillRect(leftTop - 4, topY - 2, width + 4, 8);
+  ctx.fillStyle = "rgba(200, 232, 255, 0.24)";
+  ctx.fillRect(leftTop - 4, topY - 2, width + 4, 2);
+
+  /* Side rim highlights */
+  ctx.strokeStyle = CONFIG.COLORS.pillarEdge;
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(leftTop - 2, topY + 6);
+  ctx.lineTo(leftBot, bottomY);
+  ctx.stroke();
+
+  ctx.strokeStyle = "rgba(255, 138, 82, 0.16)";
+  ctx.beginPath();
+  ctx.moveTo(rightTop + 2, topY + 6);
+  ctx.lineTo(rightBot, bottomY);
+  ctx.stroke();
+}
+
+function renderBridgesAndPillars() {
+  /* Collect unique pillar anchor positions from bridge endpoints */
+  const pillars = new Map();
+  bridges.forEach((b, idx) => {
+    const leftKey = Math.round(b.x / 20);
+    const rightKey = Math.round((b.x + b.w) / 20);
+    const existingL = pillars.get(leftKey);
+    if (!existingL || b.y < existingL.topY) {
+      pillars.set(leftKey, { x: b.x, topY: b.y, seed: 128700 + idx * 31 });
+    }
+    const existingR = pillars.get(rightKey);
+    if (!existingR || b.y < existingR.topY) {
+      pillars.set(rightKey, { x: b.x + b.w, topY: b.y, seed: 128717 + idx * 31 });
+    }
+  });
+
+  /* Draw pillars behind bridge glass caps */
+  for (const pillar of pillars.values()) {
+    drawRockPillar(pillar.x, pillar.topY, CONFIG.PILLAR_WIDTH, pillar.seed);
+  }
+
+  /* Draw each transparent glass bridge span */
+  bridges.forEach((b, idx) => {
+    ctx.save();
+
+    /* Soft under-glow beneath glass span */
+    const underGlow = ctx.createLinearGradient(0, b.y + b.h, 0, b.y + b.h + 20);
+    underGlow.addColorStop(0, b.scanned ? "rgba(94, 234, 212, 0.20)" : "rgba(92, 225, 230, 0.12)");
+    underGlow.addColorStop(1, "rgba(92, 225, 230, 0)");
+    ctx.fillStyle = underGlow;
+    ctx.fillRect(b.x, b.y + b.h, b.w, 20);
+
+    /* Semi-transparent glass body */
+    const glassGrad = ctx.createLinearGradient(0, b.y, 0, b.y + b.h);
+    glassGrad.addColorStop(0, CONFIG.COLORS.glassTop);
+    glassGrad.addColorStop(0.48, CONFIG.COLORS.glassMid);
+    glassGrad.addColorStop(1, CONFIG.COLORS.glassBottom);
+    ctx.fillStyle = glassGrad;
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+
+    /* Subtle internal structural glass bevels */
+    ctx.strokeStyle = "rgba(180, 238, 255, 0.14)";
+    ctx.lineWidth = 1;
+    const panelW = b.w / 4;
+    ctx.beginPath();
+    for (let i = 1; i < 4; i++) {
+      const px = b.x + panelW * i;
+      ctx.moveTo(px + 0.5, b.y + 2);
+      ctx.lineTo(px + 0.5, b.y + b.h - 2);
+    }
+    ctx.stroke();
+
+    /* Subtle animated refraction shimmer sweeping diagonally across the glass */
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(b.x, b.y, b.w, b.h);
+    ctx.clip();
+
+    const cycle = (state.ambientTime * 0.28 + idx * 0.31) % 1.4;
+    const shimmerCenter = b.x - 60 + cycle * (b.w + 120);
+    const shimmerGrad = ctx.createLinearGradient(shimmerCenter - 36, b.y, shimmerCenter + 36, b.y + b.h);
+    shimmerGrad.addColorStop(0, "rgba(255, 255, 255, 0)");
+    shimmerGrad.addColorStop(0.45, "rgba(175, 240, 255, 0.22)");
+    shimmerGrad.addColorStop(0.55, "rgba(255, 255, 255, 0.28)");
+    shimmerGrad.addColorStop(1, "rgba(255, 255, 255, 0)");
+    ctx.fillStyle = shimmerGrad;
+    ctx.beginPath();
+    ctx.moveTo(shimmerCenter - 30, b.y + b.h);
+    ctx.lineTo(shimmerCenter - 12, b.y);
+    ctx.lineTo(shimmerCenter + 36, b.y);
+    ctx.lineTo(shimmerCenter + 18, b.y + b.h);
+    ctx.closePath();
+    ctx.fill();
+
+    /* Faint second counter-refraction tint */
+    const tintGrad = ctx.createLinearGradient(b.x, b.y, b.x + b.w, b.y + b.h);
+    tintGrad.addColorStop(0, "rgba(92, 225, 230, 0.08)");
+    tintGrad.addColorStop(0.5, "rgba(255, 162, 108, 0.06)");
+    tintGrad.addColorStop(1, "rgba(168, 120, 255, 0.07)");
+    ctx.fillStyle = tintGrad;
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+    ctx.restore();
+
+    /* Bright top edge highlight */
+    ctx.strokeStyle = CONFIG.COLORS.glassEdgeBright;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(b.x, b.y + 1);
+    ctx.lineTo(b.x + b.w, b.y + 1);
+    ctx.stroke();
+
+    /* Crisp lower refractive edge */
+    ctx.strokeStyle = CONFIG.COLORS.glassEdgeBottom;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(b.x, b.y + b.h - 0.75);
+    ctx.lineTo(b.x + b.w, b.y + b.h - 0.75);
+    ctx.stroke();
+
+    /* Thin end-frame brackets anchoring glass to rock pillars */
+    ctx.fillStyle = "#3a455e";
+    ctx.fillRect(b.x - 2, b.y - 2, 7, b.h + 4);
+    ctx.fillRect(b.x + b.w - 5, b.y - 2, 7, b.h + 4);
+    ctx.fillStyle = "rgba(210, 248, 255, 0.55)";
+    ctx.fillRect(b.x - 1, b.y - 1, 5, 2);
+    ctx.fillRect(b.x + b.w - 4, b.y - 1, 5, 2);
+
+    ctx.restore();
+  });
+}
+
 function renderStateView() {
   const cx = CONFIG.WIDTH / 2;
-  const cy = CONFIG.HEIGHT * 0.42;
+  const cy = state.gameState === GAME_STATES.PLAYING ? 74 : CONFIG.HEIGHT * 0.24;
 
   let title = "G1286: OBSIDIAN POLARISCOPE";
   let subtitle = "";
@@ -713,6 +925,7 @@ function renderDebugOverlay() {
 function render() {
   ctx.clearRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
   renderBackground();
+  renderBridgesAndPillars();
   renderStateView();
   renderDebugOverlay();
 }
@@ -739,6 +952,7 @@ function loop(timestamp) {
 function init() {
   initBackgroundCaches();
   initEmbers();
+  initBridges();
   bindInput();
   state.lastTimestamp = 0;
   state.rafId = window.requestAnimationFrame(loop);
